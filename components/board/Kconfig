@@ -1,0 +1,26 @@
+menu "Board pins"
+
+    config BOARD_LED_GPIO
+        int "Onboard LED GPIO"
+        range -1 39
+        default 2
+        help
+            GPIO of the onboard LED (blue LED on GPIO2 for Ai-Thinker ESP-32S dev boards).
+            Set to -1 if the board has none.
+
+    config BOARD_EXT_LED_GPIO
+        int "External LED GPIO"
+        range -1 39
+        default 26
+        help
+            GPIO driving an external LED (through a 220-330 ohm resistor to GND).
+            Set to -1 if no external LED is wired. Driven together with the onboard LED.
+
+    config BOARD_PIR_GPIO
+        int "PIR sensor output GPIO"
+        range 0 39
+        default 27
+        help
+            GPIO connected to the HC-SR501 OUT pin (HIGH while motion is detected).
+
+endmenu

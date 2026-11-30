@@ -1,55 +1,89 @@
-# ESP32 Hello World
+# ESP32 projects
 
-A minimal [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) project for an Ai-Thinker **ESP-32S** dev board (ESP-WROOM-32 equivalent, classic ESP32, 4 MB flash).
+Small [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) apps for an Ai-Thinker **ESP-32S** dev board (ESP-WROOM-32 equivalent, classic ESP32, 4 MB flash). Each app is its own ESP-IDF project, and they share board code in `components/board`.
 
-On boot it prints `Hello world!` and chip info over serial, then blinks the onboard LED (GPIO2) once per second while logging a tick counter.
+| App | What it does |
+|---|---|
+| [`hello_world/`](hello_world/) | Prints `Hello world!` and chip info, then blinks the LEDs once per second |
+| [`pir_led/`](pir_led/) | Lights the LEDs while an HC-SR501 PIR sensor detects motion |
 
 ## Requirements
 - ESP-IDF v6.1.1 installed, with its environment loaded so `idf.py` is on your `PATH`
 - An ESP-32S dev board and a USB **data** cable (some cables only carry power)
 - USB-UART driver for your board's chip if macOS doesn't detect it (CP2102 or CH340)
 
-## Build
+## Build, flash, monitor
+Choose an app with `-C <app>`:
 ```sh
-idf.py build
+idf.py -C pir_led build
+idf.py -C pir_led -p /dev/cu.usbserial-0001 flash monitor
 ```
-The target is already set to `esp32`. On a fresh clone, if the build complains about the target, run `idf.py set-target esp32` first.
+Press **Ctrl-]** to exit the monitor. Each app has its own `build/` folder and `sdkconfig`, so the apps don't interfere with each other. On a fresh clone, run `idf.py -C <app> set-target esp32` once before the first build.
 
-## Flash and monitor
-1. Plug in the board and find its serial port:
-   ```sh
-   ls /dev/cu.*
-   ```
-   On the development Mac the board shows up as `/dev/cu.usbserial-0001`. Other machines or USB-UART chips may use a different name, such as `/dev/cu.wchusbserial-XXXX` for CH340.
-2. Flash and open the serial monitor:
-   ```sh
-   idf.py -p /dev/cu.usbserial-0001 flash monitor
-   ```
-   Press **Ctrl-]** to exit the monitor.
+**Finding the port:** run `ls /dev/cu.*` with the board plugged in. On the development Mac the board shows up as `/dev/cu.usbserial-0001`. Other machines or USB-UART chips may use a different name, such as `/dev/cu.wchusbserial-XXXX` for CH340.
 
-Output captured from the real board (ESP32 rev v3.1):
+## Pins
+Pins are set in `idf.py -C <app> menuconfig` → **Board pins**. The defaults are:
+
+| Function | GPIO | Notes |
+|---|---|---|
+| Onboard LED | 2 | Blue LED; tested on the Ai-Thinker ESP-32S board |
+| External LED | 26 | Optional; set to -1 if not wired |
+| PIR sensor OUT | 27 | Used by `pir_led` |
+
+## hello_world
+Output captured from the real board:
 ```
-I (235) hello: Hello world!
-I (235) hello: Chip: esp32, 2 core(s), revision v3.1, 4 MB flash
-I (245) hello: tick 0 (LED on)
-I (1245) hello: tick 1 (LED off)
-I (2245) hello: tick 2 (LED on)
+I (236) hello: Hello world!
+I (236) board: Chip: esp32, 2 core(s), revision v3.1, 4 MB flash
+I (246) hello: tick 0 (LED on)
+I (1246) hello: tick 1 (LED off)
 ...
 ```
-The blue onboard LED on GPIO2 blinks once per second (tested on the Ai-Thinker ESP-32S board).
+
+## pir_led
+Based on Project 4 of the ESP32 Basic Starter Kit guide, with an LED instead of the buzzer.
+
+### Wiring
+| From | To |
+|---|---|
+| HC-SR501 **VCC** | ESP32 **VIN** (5 V from USB; the sensor needs 5 V) |
+| HC-SR501 **GND** | ESP32 **GND** |
+| HC-SR501 **OUT** | ESP32 **GPIO27** |
+| ESP32 **GPIO26** → 220–330 Ω resistor → LED long leg (anode) | LED short leg (cathode) → **GND** |
+
+The OUT pin is a simple on/off signal: HIGH (3.3 V, safe for the ESP32) while it detects motion, LOW otherwise. The onboard blue LED and the external LED both follow it.
+
+### Tuning the sensor
+- **Warm-up:** for about 30–60 s after power-on the sensor can trigger for no reason. That's normal.
+- **Time knob:** sets how long OUT stays HIGH after motion (about 3 s up to about 5 min). Turn it down if the LED stays on too long.
+- **Sensitivity knob:** sets detection range (about 3–7 m).
+- It detects warm things that *move*. A person standing still isn't detected.
+
+Expected output:
+```
+I (237) pir: PIR motion -> LED
+I (237) board: Chip: esp32, 2 core(s), revision v3.1, 4 MB flash
+I (247) pir: PIR on GPIO27, LEDs on GPIO2 / GPIO26
+I (247) pir: Sensor needs ~30-60 s to warm up after power-on; false triggers are normal until then
+I (257) pir: No motion
+I (...) pir: Motion detected
+I (...) pir: Motion ended (lasted 3.1 s)
+```
 
 ## Troubleshooting
 | Problem | Fix |
 |---|---|
 | Flashing hangs at `Connecting...` | Hold **BOOT**, tap **EN**, release **BOOT** |
 | No new serial port appears | Install the CP2102/CH340 driver; try another USB cable |
-| Serial output works but LED doesn't blink | Your board's LED is on another pin (or there isn't one); change `BLINK_GPIO` in `main/main.c` |
+| `Resource busy` / port in use | Close any other serial monitor using the port |
+| An LED doesn't light | Check its pin in menuconfig → Board pins; for the external LED, check polarity and the resistor |
+| PIR LED never turns off | Wait for the warm-up to finish, then turn the time knob down |
 
 ## Project layout
 ```
-main/main.c          application code (app_main)
-main/CMakeLists.txt  component definition
-CMakeLists.txt       top-level project
-sdkconfig.defaults   config overrides (4 MB flash)
+components/board/    shared code: pin config (Kconfig), LED helpers, chip info
+hello_world/         hello world app (CMakeLists.txt, sdkconfig.defaults, main/)
+pir_led/             PIR → LED app (same structure)
 AGENTS.md            notes for AI coding agents (CLAUDE.md imports it)
 ```
