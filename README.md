@@ -1,4 +1,4 @@
-# ESP32 projects
+# esp32-test-projects
 
 Small [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) apps for an Ai-Thinker **ESP-32S** dev board (ESP-WROOM-32 equivalent, classic ESP32, 4 MB flash). Each app is its own ESP-IDF project, and they share board code in `components/board`.
 
@@ -21,6 +21,24 @@ idf.py -C pir_led -p /dev/cu.usbserial-0001 flash monitor
 Press **Ctrl-]** to exit the monitor. Each app has its own `build/` folder and `sdkconfig`, so the apps don't interfere with each other. On a fresh clone, run `idf.py -C <app> set-target esp32` once before the first build.
 
 **Finding the port:** run `ls /dev/cu.*` with the board plugged in. On the development Mac the board shows up as `/dev/cu.usbserial-0001`. Other machines or USB-UART chips may use a different name, such as `/dev/cu.wchusbserial-XXXX` for CH340.
+
+## Serial console
+The apps log to the USB serial port at 115200 baud. To watch it, open a terminal where the ESP-IDF environment is loaded and run, from the repo root:
+```sh
+idf.py -C pir_led -p /dev/cu.usbserial-0001 monitor
+```
+Opening the monitor resets the board, so you see the startup messages first.
+
+| Keys | Action |
+|---|---|
+| **Ctrl-]** | Exit the monitor |
+| **Ctrl-T**, then **Ctrl-R** | Reset the board without quitting |
+| **Ctrl-T**, then **Ctrl-H** | List the other shortcuts |
+
+- **Only one program can use the port at a time.** Quit the monitor before flashing, or flashing fails with "port busy". To flash and then watch in one step: `idf.py -C <app> -p /dev/cu.usbserial-0001 flash monitor`.
+- **Match `-C` to the app that's on the board.** If the firmware crashes, the monitor uses that app's build files to show which line of code caused it.
+- **Use a real terminal.** The monitor needs a live keyboard, so it won't work when run from inside an AI coding agent such as Claude Code.
+- **Without ESP-IDF loaded,** macOS's built-in `screen` works too: `screen /dev/cu.usbserial-0001 115200`. To quit, press **Ctrl-A**, then **K**, then **Y**. You get plain text, without the crash decoding or reset shortcuts.
 
 ## Pins
 Pins are set in `idf.py -C <app> menuconfig` → **Board pins**. The defaults are:
@@ -76,7 +94,7 @@ I (...) pir: Motion ended (lasted 3.1 s)
 |---|---|
 | Flashing hangs at `Connecting...` | Hold **BOOT**, tap **EN**, release **BOOT** |
 | No new serial port appears | Install the CP2102/CH340 driver; try another USB cable |
-| `Resource busy` / port in use | Close any other serial monitor using the port |
+| `Resource busy` / port busy when flashing | Quit the serial monitor (or `screen`) first; see [Serial console](#serial-console) |
 | An LED doesn't light | Check its pin in menuconfig → Board pins; for the external LED, check polarity and the resistor |
 | PIR LED never turns off | Wait for the warm-up to finish, then turn the time knob down |
 
