@@ -1,3 +1,9 @@
 build/
 sdkconfig
 sdkconfig.old
+
+# Editor files
+*.swp
+*.swo
+*~
+.DS_Store
