@@ -5,12 +5,28 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "board.h"
+#include "pir_state.h"
+#include "web.h"
+#include "wifi.h"
 
 // How often the PIR output is sampled. The sensor holds its output for
 // seconds, so 50 ms is far faster than needed and keeps the LED responsive.
 #define POLL_MS 50
 
 static const char *TAG = "pir";
+
+// Written by the poll loop, read by the HTTP server task; guarded by s_lock
+// because a 64-bit timestamp can't be read atomically on the ESP32.
+static pir_state_t s_state = { .motion = false, .last_motion_us = -1, .motion_count = 0 };
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+
+pir_state_t pir_state_get(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    pir_state_t copy = s_state;
+    taskEXIT_CRITICAL(&s_lock);
+    return copy;
+}
 
 void app_main(void)
 {
@@ -31,17 +47,30 @@ void app_main(void)
              BOARD_PIR_GPIO, BOARD_LED_GPIO, BOARD_EXT_LED_GPIO);
     ESP_LOGI(TAG, "Sensor needs ~30-60 s to warm up after power-on; false triggers are normal until then");
 
+    // Both return immediately; the LEDs work whether or not Wi-Fi comes up.
+    wifi_start();
+    web_start();
+
     int last = -1;
-    int64_t motion_start_us = 0;
     while (true) {
         int level = gpio_get_level(BOARD_PIR_GPIO);
         if (level != last) {
             board_leds_set(level);
+            int64_t now_us = esp_timer_get_time();
+
+            taskENTER_CRITICAL(&s_lock);
+            int64_t started_us = s_state.last_motion_us;
+            s_state.motion = level;
             if (level) {
-                motion_start_us = esp_timer_get_time();
+                s_state.last_motion_us = now_us;
+                s_state.motion_count++;
+            }
+            taskEXIT_CRITICAL(&s_lock);
+
+            if (level) {
                 ESP_LOGI(TAG, "Motion detected");
             } else if (last == 1) {
-                int64_t ms = (esp_timer_get_time() - motion_start_us) / 1000;
+                int64_t ms = (now_us - started_us) / 1000;
                 ESP_LOGI(TAG, "Motion ended (lasted %" PRId64 ".%" PRId64 " s)", ms / 1000, (ms % 1000) / 100);
             } else {
                 ESP_LOGI(TAG, "No motion");

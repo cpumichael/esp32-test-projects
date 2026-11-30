@@ -11,3 +11,10 @@
 
 # PDFs
 *.pdf
+
+# Wi-Fi credentials (see secrets.defaults.example) — never commit
+secrets.defaults
+secrets.default
+**/managed_components/
+**/dependencies.lock
+**/.cache/

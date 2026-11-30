@@ -19,10 +19,17 @@ ESP-IDF apps for an Ai-Thinker **ESP-32S** module (ESP-WROOM-32 equivalent: clas
 - `components/board/`: shared component.
   - `Kconfig`: "Board pins" menu: `CONFIG_BOARD_LED_GPIO` (2, onboard blue LED, confirmed), `CONFIG_BOARD_EXT_LED_GPIO` (26, -1 = none), `CONFIG_BOARD_PIR_GPIO` (27).
   - `include/board.h`: `BOARD_*_GPIO` macros, `board_leds_init()`, `board_leds_set(bool)` (drives all configured LEDs together), `board_log_chip_info()`.
-- `hello_world/`: logs "Hello world!" + chip info, blinks the LEDs at 1 Hz with a tick log.
-- `pir_led/`: polls the HC-SR501 OUT pin (pull-down, 50 ms) and mirrors it to the LEDs; logs `Motion detected` / `Motion ended (lasted X s)` on changes.
-- Each app: `CMakeLists.txt` (sets `EXTRA_COMPONENT_DIRS ../components`), `sdkconfig.defaults` (4 MB flash), `main/`.
-- Generated and git-ignored: `**/build/`, `**/sdkconfig`. The kit PDF (`*.pdf`) is also ignored and must not be committed.
+- `components/wifi/`: `wifi_start()` (non-blocking STA connect, exponential-backoff reconnect, mDNS `<CONFIG_WIFI_HOSTNAME>.local` + `_http._tcp`), `wifi_is_connected()`. Kconfig: `WIFI_SSID`, `WIFI_PASSWORD`, `WIFI_HOSTNAME`. Depends on managed component `espressif/mdns` (`idf_component.yml`). Apps using it must set `CONFIG_MDNS_ENABLE_CONSOLE_CLI=n` in `sdkconfig.defaults`.
+- `hello_world/`: logs "Hello world!" + chip info, blinks the LEDs at 1 Hz with a tick log. Uses `board` only.
+- `pir_led/`: polls the HC-SR501 OUT pin (pull-down, 50 ms) and mirrors it to the LEDs; logs `Motion detected` / `Motion ended (lasted X s)` on changes. State is shared with the web server through `pir_state_get()` (spinlock-guarded). `web.c` serves `GET /` (embedded `main/index.html`, polls every 1 s) and `GET /api/state` → `{"motion":bool,"last_motion_s_ago":int|null,"motion_count":int,"uptime_s":int}`. Hostname `pir`, 1.5 MB app partition.
+- Each app: `CMakeLists.txt` lists exactly the shared components it uses in `EXTRA_COMPONENT_DIRS` (not all of `../components`, so apps don't pull in each other's dependencies), `sdkconfig.defaults` (4 MB flash), `main/`.
+- Generated and git-ignored: `**/build/`, `**/sdkconfig`, `**/managed_components/`, `**/dependencies.lock`. The kit PDF (`*.pdf`) is also ignored and must not be committed.
+
+## Secrets (Wi-Fi credentials)
+- They live in `secrets.defaults` at the repo root (git-ignored); `secrets.defaults.example` shows the format. Apps that need Wi-Fi append it to `SDKCONFIG_DEFAULTS` in their `CMakeLists.txt`.
+- **Never read, print, log or commit `secrets.defaults`**, or the `CONFIG_WIFI_SSID`/`CONFIG_WIFI_PASSWORD` lines of a generated `sdkconfig`. Check them by key name and length only.
+- String values must be double-quoted. After changing the file, delete `<app>/sdkconfig` so the defaults are applied again.
+- Credentials are compiled into the firmware: build output and `.bin` files contain them.
 
 ## Adding an app
 1. Copy an existing app directory and change `project(<name>)` in its `CMakeLists.txt`.

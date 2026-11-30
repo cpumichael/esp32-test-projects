@@ -1,0 +1,18 @@
+menu "Wi-Fi"
+
+    config WIFI_SSID
+        string "Network name (SSID)"
+        default ""
+        help
+            2.4 GHz network to join. Set it in secrets.defaults at the repo root
+            (git-ignored), not here. Leave empty to run without Wi-Fi.
+
+    config WIFI_PASSWORD
+        string "Password"
+        default ""
+
+    config WIFI_HOSTNAME
+        string "Hostname (reachable as <hostname>.local via mDNS)"
+        default "esp32"
+
+endmenu

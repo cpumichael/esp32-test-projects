@@ -5,7 +5,7 @@ Small [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) apps for an Ai-Thi
 | App | What it does |
 |---|---|
 | [`hello_world/`](hello_world/) | Prints `Hello world!` and chip info, then blinks the LEDs once per second |
-| [`pir_led/`](pir_led/) | Lights the LEDs while an HC-SR501 PIR sensor detects motion |
+| [`pir_led/`](pir_led/) | Lights the LEDs while an HC-SR501 PIR sensor detects motion, and shows the status on a web page over Wi-Fi |
 
 ## Requirements
 - ESP-IDF v6.1.1 installed, with its environment loaded so `idf.py` is on your `PATH`
@@ -78,13 +78,37 @@ The OUT pin is a simple on/off signal: HIGH (3.3 V, safe for the ESP32) while it
 - **Sensitivity knob:** sets detection range (about 3–7 m).
 - It detects warm things that *move*. A person standing still isn't detected.
 
+### Wi-Fi and web page
+1. Copy `secrets.defaults.example` (repo root) to `secrets.defaults` and fill in your network. The values **must be in double quotes**:
+   ```
+   CONFIG_WIFI_SSID="MyNetwork"
+   CONFIG_WIFI_PASSWORD="my password"
+   ```
+   `secrets.defaults` is git-ignored. The credentials are compiled into the firmware, so don't share `build/` or the `.bin` files.
+2. Build and flash `pir_led`. If the build can't find the file, it warns, and the app runs without Wi-Fi (the LEDs still work).
+3. The serial log shows `wifi: Connected: IP 10.x.x.x, http://pir.local/`. Open **http://pir.local/** in a browser on the same network.
+
+The ESP32 only uses **2.4 GHz**. A dual-band router that uses the same network name on both bands is fine; the board joins the 2.4 GHz side.
+
+The page asks the board for `/api/state` every second and updates itself. You can query the same endpoint from scripts:
+```sh
+curl http://pir.local/api/state
+{"motion":false,"last_motion_s_ago":12,"motion_count":3,"uptime_s":812}
+```
+`last_motion_s_ago` is `null` until the first motion after boot. There's no login: anyone on your network can view the page. It's read-only, so nothing can be controlled from it.
+
+The hostname (`pir`) is `CONFIG_WIFI_HOSTNAME` in `pir_led/sdkconfig.defaults`.
+
 Expected output:
 ```
 I (237) pir: PIR motion -> LED
 I (237) board: Chip: esp32, 2 core(s), revision v3.1, 4 MB flash
 I (247) pir: PIR on GPIO27, LEDs on GPIO2 / GPIO26
 I (247) pir: Sensor needs ~30-60 s to warm up after power-on; false triggers are normal until then
-I (257) pir: No motion
+I (776) wifi: Connecting to "MyNetwork"...
+I (786) web: HTTP server on port 80
+I (786) pir: No motion
+I (5856) wifi: Connected: IP 10.1.10.137, http://pir.local/
 I (...) pir: Motion detected
 I (...) pir: Motion ended (lasted 3.1 s)
 ```
@@ -97,11 +121,17 @@ I (...) pir: Motion ended (lasted 3.1 s)
 | `Resource busy` / port busy when flashing | Quit the serial monitor (or `screen`) first; see [Serial console](#serial-console) |
 | An LED doesn't light | Check its pin in menuconfig → Board pins; for the external LED, check polarity and the resistor |
 | PIR LED never turns off | Wait for the warm-up to finish, then turn the time knob down |
+| `No SSID configured` in the log | `secrets.defaults` is missing or the values aren't in double quotes. Fix it, then `rm pir_led/sdkconfig` and rebuild |
+| Wi-Fi keeps retrying (`Disconnected (reason N)`) | Wrong password, or the network is 5 GHz only. Some routers' "band steering"/"smart connect" settings need turning off for 2.4 GHz devices |
+| `pir.local` doesn't open | The first `.local` lookup can take a few seconds; retry. Otherwise use the IP address from the serial log |
+| `phy_init: failed to load RF calibration data` on first boot | Harmless; the board calibrates the radio once and saves the result |
 
 ## Project layout
 ```
 components/board/    shared code: pin config (Kconfig), LED helpers, chip info
+components/wifi/     shared code: Wi-Fi station with auto-reconnect, mDNS hostname
 hello_world/         hello world app (CMakeLists.txt, sdkconfig.defaults, main/)
-pir_led/             PIR → LED app (same structure)
+pir_led/             PIR → LED app + web server (main/web.c, main/index.html)
+secrets.defaults     your Wi-Fi credentials (git-ignored; copy from secrets.defaults.example)
 AGENTS.md            notes for AI coding agents (CLAUDE.md imports it)
 ```
