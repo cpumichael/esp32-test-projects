@@ -20,21 +20,23 @@ The target is already set to `esp32`. On a fresh clone, if the build complains a
    ```sh
    ls /dev/cu.*
    ```
-   Look for something like `/dev/cu.usbserial-XXXX` or `/dev/cu.wchusbserial-XXXX`.
+   On the development Mac the board shows up as `/dev/cu.usbserial-0001`. Other machines or USB-UART chips may use a different name, such as `/dev/cu.wchusbserial-XXXX` for CH340.
 2. Flash and open the serial monitor:
    ```sh
-   idf.py -p /dev/cu.usbserial-XXXX flash monitor
+   idf.py -p /dev/cu.usbserial-0001 flash monitor
    ```
    Press **Ctrl-]** to exit the monitor.
 
-Expected output:
+Output captured from the real board (ESP32 rev v3.1):
 ```
-I (...) hello: Hello world!
-I (...) hello: Chip: esp32, 2 core(s), revision vX.Y, 4 MB flash
-I (...) hello: tick 0 (LED on)
-I (...) hello: tick 1 (LED off)
+I (235) hello: Hello world!
+I (235) hello: Chip: esp32, 2 core(s), revision v3.1, 4 MB flash
+I (245) hello: tick 0 (LED on)
+I (1245) hello: tick 1 (LED off)
+I (2245) hello: tick 2 (LED on)
 ...
 ```
+The blue onboard LED on GPIO2 blinks once per second (tested on the Ai-Thinker ESP-32S board).
 
 ## Troubleshooting
 | Problem | Fix |
