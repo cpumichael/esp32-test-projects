@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// Snapshot of the PIR state, written by the poll loop in main.c and read by the web server.
+// Snapshot of the PIR state, written by the poll loop and read by the web server and OLED task.
 typedef struct {
     bool motion;              // sensor output currently HIGH
     int64_t last_motion_us;   // esp_timer time of the last motion start, -1 if none yet

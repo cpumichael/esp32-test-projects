@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "board.h"
+#include "pir_oled.h"
 #include "pir_state.h"
 #include "web.h"
 #include "wifi.h"
@@ -15,7 +16,7 @@
 
 static const char *TAG = "pir";
 
-// Written by the poll loop, read by the HTTP server task; guarded by s_lock
+// Written by the poll loop, read by the HTTP server and OLED tasks; guarded by s_lock
 // because a 64-bit timestamp can't be read atomically on the ESP32.
 static pir_state_t s_state = { .motion = false, .last_motion_us = -1, .motion_count = 0 };
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -50,6 +51,7 @@ void app_main(void)
     // Both return immediately; the LEDs work whether or not Wi-Fi comes up.
     wifi_start();
     web_start();
+    pir_oled_start();
 
     int last = -1;
     while (true) {
