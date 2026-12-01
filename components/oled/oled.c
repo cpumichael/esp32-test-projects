@@ -119,7 +119,7 @@ void oled_pixel(int x, int y, bool on)
 }
 
 // Light a clipped region using one mask per SSD1306 page.
-static void oled_fill_rect(int64_t left, int64_t top, int64_t right, int64_t bottom)
+static void oled_fill_rect(int left, int top, int right, int bottom)
 {
     if (left < 0) left = 0;
     if (top < 0) top = 0;
@@ -151,15 +151,15 @@ void oled_rect(int x, int y, int w, int h, bool filled)
 {
     if (w <= 0 || h <= 0) return;
 
-    int64_t right = (int64_t)x + w;
-    int64_t bottom = (int64_t)y + h;
+    int right = x + w;
+    int bottom = y + h;
     if (filled || w <= 2 || h <= 2) {
         oled_fill_rect(x, y, right, bottom);
         return;
     }
 
-    int64_t next_x = (int64_t)x + 1;
-    int64_t next_y = (int64_t)y + 1;
+    int next_x = x + 1;
+    int next_y = y + 1;
     oled_fill_rect(x, y, right, next_y);
     oled_fill_rect(x, bottom - 1, right, bottom);
     oled_fill_rect(x, next_y, next_x, bottom - 1);
