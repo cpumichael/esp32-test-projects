@@ -60,10 +60,13 @@ void app_main(void)
     ESP_LOGI(TAG, "Boot intro");
     boot_intro();
 
+    // Leave black in display RAM, then switch white/black with the SSD1306
+    // "entire display on" command: instant, no frame transfer, no visible paint.
+    oled_clear();
+    oled_show();
     ESP_LOGI(TAG, "Flashing white/black every %d ms", FLASH_MS);
     for (bool white = true;; white = !white) {
-        oled_fill(white);
-        oled_show();
+        oled_all_on(white);
         board_leds_set(white);   // LED follows the screen as a cross-check
         ESP_LOGI(TAG, "%s", white ? "white" : "black");
         delay_ms(FLASH_MS);

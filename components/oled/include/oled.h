@@ -27,3 +27,7 @@ int oled_text_width(const char *s, int scale);
 
 esp_err_t oled_show(void);              // push the framebuffer to the display
 esp_err_t oled_power(bool on);          // display on/off (contents kept)
+
+// Instantly light every pixel (true) or go back to showing the framebuffer
+// (false). One 1-byte command, no frame transfer, so there is no visible paint.
+esp_err_t oled_all_on(bool on);

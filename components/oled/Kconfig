@@ -6,6 +6,15 @@ menu "OLED display"
         help
             7-bit I2C address of the SSD1306. Most 0.96" modules use 0x3C; some use 0x3D.
 
+    config OLED_I2C_HZ
+        int "I2C clock (Hz)"
+        range 100000 1000000
+        default 400000
+        help
+            400 kHz is the SSD1306 rated maximum (~23 ms per full frame).
+            Most modules also work at 1 MHz (~10 ms per frame), which reduces
+            the visible top-to-bottom paint on full-screen updates.
+
     config OLED_WIDTH
         int "Width in pixels"
         default 128

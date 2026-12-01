@@ -6,10 +6,10 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_ssd1306.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "oled";
 
-#define I2C_HZ          (400 * 1000)
 #define I2C_TIMEOUT_MS  50
 
 extern const uint8_t oled_font5x7[][5];   // font5x7.c, ASCII 0x20..0x7E
@@ -17,6 +17,11 @@ extern const uint8_t oled_font5x7[][5];   // font5x7.c, ASCII 0x20..0x7E
 // SSD1306 page layout: byte (x + W * (y / 8)), bit (y % 8); bit set = pixel lit.
 static uint8_t s_fb[OLED_WIDTH * OLED_HEIGHT / 8];
 static esp_lcd_panel_handle_t s_panel;
+static esp_lcd_panel_io_handle_t s_io;
+
+// SSD1306 "entire display on": 0xA5 lights every pixel regardless of RAM, 0xA4 shows RAM again.
+#define SSD1306_CMD_ENTIRE_DISPLAY_RAM 0xA4
+#define SSD1306_CMD_ENTIRE_DISPLAY_ON  0xA5
 
 esp_err_t oled_init(void)
 {
@@ -43,16 +48,15 @@ esp_err_t oled_init(void)
         return ESP_ERR_NOT_FOUND;
     }
 
-    esp_lcd_panel_io_handle_t io;
     const esp_lcd_panel_io_i2c_config_t io_cfg = {
         .dev_addr = CONFIG_OLED_I2C_ADDR,
-        .scl_speed_hz = I2C_HZ,
+        .scl_speed_hz = CONFIG_OLED_I2C_HZ,
         .control_phase_bytes = 1,  // values per the SSD1306 datasheet / IDF i2c_oled example
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
         .dc_bit_offset = 6,
     };
-    err = esp_lcd_new_panel_io_i2c(bus, &io_cfg, &io);
+    err = esp_lcd_new_panel_io_i2c(bus, &io_cfg, &s_io);
     if (err != ESP_OK) {
         return err;
     }
@@ -63,7 +67,7 @@ esp_err_t oled_init(void)
         .reset_gpio_num = -1,      // these modules have no reset pin
         .vendor_config = &ssd_cfg,
     };
-    err = esp_lcd_new_panel_ssd1306(io, &panel_cfg, &s_panel);
+    err = esp_lcd_new_panel_ssd1306(s_io, &panel_cfg, &s_panel);
     if (err == ESP_OK) err = esp_lcd_panel_reset(s_panel);
     if (err == ESP_OK) err = esp_lcd_panel_init(s_panel);
     if (err == ESP_OK) err = esp_lcd_panel_disp_on_off(s_panel, true);
@@ -72,9 +76,14 @@ esp_err_t oled_init(void)
         return err;
     }
 
+    // Clear the screen, timing one full-frame transfer so the bus speed is visible in the log.
     oled_clear();
+    int64_t t0 = esp_timer_get_time();
     err = oled_show();
-    ESP_LOGI(TAG, "SSD1306 %dx%d ready at 0x%02X", OLED_WIDTH, OLED_HEIGHT, CONFIG_OLED_I2C_ADDR);
+    int64_t frame_us = esp_timer_get_time() - t0;
+    ESP_LOGI(TAG, "SSD1306 %dx%d ready at 0x%02X, I2C %d kHz, full frame: %d.%d ms",
+             OLED_WIDTH, OLED_HEIGHT, CONFIG_OLED_I2C_ADDR, CONFIG_OLED_I2C_HZ / 1000,
+             (int)(frame_us / 1000), (int)(frame_us % 1000 / 100));
     return err;
 }
 
@@ -144,6 +153,11 @@ int oled_text_width(const char *s, int scale)
 esp_err_t oled_show(void)
 {
     return esp_lcd_panel_draw_bitmap(s_panel, 0, 0, OLED_WIDTH, OLED_HEIGHT, s_fb);
+}
+
+esp_err_t oled_all_on(bool on)
+{
+    return esp_lcd_panel_io_tx_param(s_io, on ? SSD1306_CMD_ENTIRE_DISPLAY_ON : SSD1306_CMD_ENTIRE_DISPLAY_RAM, NULL, 0);
 }
 
 esp_err_t oled_power(bool on)

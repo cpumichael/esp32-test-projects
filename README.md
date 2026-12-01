@@ -77,12 +77,22 @@ On boot, a rectangle grows from the centre to the edge, then **ESP32 / OLED OK**
 
 Expected output:
 ```
-I (379) oled: SSD1306 128x64 ready at 0x3C
-I (379) oled_demo: Boot intro
-I (3529) oled_demo: Flashing white/black every 1000 ms
-I (3549) oled_demo: white
-I (4569) oled_demo: black
+I (370) oled: SSD1306 128x64 ready at 0x3C, I2C 1000 kHz, full frame: 11.0 ms
+I (370) oled_demo: Boot intro
+I (3350) oled_demo: Flashing white/black every 1000 ms
+I (3350) oled_demo: white
+I (4350) oled_demo: black
 ```
+
+### Screen update speed
+The display only gets data over I2C, so every full-screen update sends 1 KB. The SSD1306 shows pixels as they arrive and has no second buffer, so a slow transfer shows as a top-to-bottom "paint":
+
+| I2C clock | Full frame | Notes |
+|---|---|---|
+| 400 kHz | 25 ms | SSD1306 rated maximum; the paint is visible on full-screen changes |
+| 1 MHz | 11 ms | Out of spec but works on our module; `oled_demo` uses this (`CONFIG_OLED_I2C_HZ` in `oled_demo/sdkconfig.defaults`) |
+
+For whole-screen white/black, `oled_all_on(true/false)` uses the controller's "entire display on" command (0xA5/0xA4). It's one byte, so it switches instantly with no paint. That's what the flash loop uses. If the picture ever looks garbled, go back to 400 kHz (menuconfig → OLED display → I2C clock).
 If the display isn't found, the log says `OLED not found at 0x3C ...` and the LEDs blink fast. The I2C address (0x3C, or 0x3D on some modules) and the size are in `idf.py -C oled_demo menuconfig` → **OLED display**.
 
 ## pir_led
