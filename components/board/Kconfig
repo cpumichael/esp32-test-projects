@@ -23,4 +23,18 @@ menu "Board pins"
         help
             GPIO connected to the HC-SR501 OUT pin (HIGH while motion is detected).
 
+    config BOARD_I2C_SDA_GPIO
+        int "I2C SDA GPIO"
+        range 0 33
+        default 21
+        help
+            I2C data line (OLED display). GPIO21 is the usual ESP32 SDA pin.
+
+    config BOARD_I2C_SCL_GPIO
+        int "I2C SCL GPIO"
+        range 0 33
+        default 22
+        help
+            I2C clock line (OLED display). GPIO22 is the usual ESP32 SCL pin.
+
 endmenu

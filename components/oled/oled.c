@@ -1,0 +1,152 @@
+#include <string.h>
+#include "oled.h"
+#include "board.h"
+#include "driver/i2c_master.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_ssd1306.h"
+#include "esp_log.h"
+
+static const char *TAG = "oled";
+
+#define I2C_HZ          (400 * 1000)
+#define I2C_TIMEOUT_MS  50
+
+extern const uint8_t oled_font5x7[][5];   // font5x7.c, ASCII 0x20..0x7E
+
+// SSD1306 page layout: byte (x + W * (y / 8)), bit (y % 8); bit set = pixel lit.
+static uint8_t s_fb[OLED_WIDTH * OLED_HEIGHT / 8];
+static esp_lcd_panel_handle_t s_panel;
+
+esp_err_t oled_init(void)
+{
+    i2c_master_bus_handle_t bus;
+    const i2c_master_bus_config_t bus_cfg = {
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .i2c_port = -1,                       // pick any free port
+        .sda_io_num = BOARD_I2C_SDA_GPIO,
+        .scl_io_num = BOARD_I2C_SCL_GPIO,
+        .flags.enable_internal_pullup = true, // most OLED modules also have their own
+    };
+    esp_err_t err = i2c_new_master_bus(&bus_cfg, &bus);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "I2C bus init failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    if (i2c_master_probe(bus, CONFIG_OLED_I2C_ADDR, I2C_TIMEOUT_MS) != ESP_OK) {
+        ESP_LOGE(TAG, "OLED not found at 0x%02X (SDA GPIO%d, SCL GPIO%d). Check wiring and power "
+                      "(VIN -> 3.3V), SDA/SCL not swapped, or try address 0x3D in menuconfig.",
+                 CONFIG_OLED_I2C_ADDR, BOARD_I2C_SDA_GPIO, BOARD_I2C_SCL_GPIO);
+        i2c_del_master_bus(bus);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    esp_lcd_panel_io_handle_t io;
+    const esp_lcd_panel_io_i2c_config_t io_cfg = {
+        .dev_addr = CONFIG_OLED_I2C_ADDR,
+        .scl_speed_hz = I2C_HZ,
+        .control_phase_bytes = 1,  // values per the SSD1306 datasheet / IDF i2c_oled example
+        .lcd_cmd_bits = 8,
+        .lcd_param_bits = 8,
+        .dc_bit_offset = 6,
+    };
+    err = esp_lcd_new_panel_io_i2c(bus, &io_cfg, &io);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    esp_lcd_panel_ssd1306_config_t ssd_cfg = { .height = OLED_HEIGHT };
+    const esp_lcd_panel_dev_config_t panel_cfg = {
+        .bits_per_pixel = 1,
+        .reset_gpio_num = -1,      // these modules have no reset pin
+        .vendor_config = &ssd_cfg,
+    };
+    err = esp_lcd_new_panel_ssd1306(io, &panel_cfg, &s_panel);
+    if (err == ESP_OK) err = esp_lcd_panel_reset(s_panel);
+    if (err == ESP_OK) err = esp_lcd_panel_init(s_panel);
+    if (err == ESP_OK) err = esp_lcd_panel_disp_on_off(s_panel, true);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "SSD1306 init failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    oled_clear();
+    err = oled_show();
+    ESP_LOGI(TAG, "SSD1306 %dx%d ready at 0x%02X", OLED_WIDTH, OLED_HEIGHT, CONFIG_OLED_I2C_ADDR);
+    return err;
+}
+
+void oled_clear(void)
+{
+    memset(s_fb, 0, sizeof(s_fb));
+}
+
+void oled_fill(bool on)
+{
+    memset(s_fb, on ? 0xFF : 0x00, sizeof(s_fb));
+}
+
+void oled_pixel(int x, int y, bool on)
+{
+    if (x < 0 || x >= OLED_WIDTH || y < 0 || y >= OLED_HEIGHT) {
+        return;
+    }
+    uint8_t *b = &s_fb[x + OLED_WIDTH * (y / 8)];
+    if (on) {
+        *b |= 1 << (y % 8);
+    } else {
+        *b &= ~(1 << (y % 8));
+    }
+}
+
+void oled_rect(int x, int y, int w, int h, bool filled)
+{
+    for (int i = 0; i < w; i++) {
+        for (int j = 0; j < h; j++) {
+            if (filled || i == 0 || j == 0 || i == w - 1 || j == h - 1) {
+                oled_pixel(x + i, y + j, true);
+            }
+        }
+    }
+}
+
+int oled_text(int x, int y, const char *s, int scale)
+{
+    if (scale < 1) scale = 1;
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c < 0x20 || c > 0x7E) c = '?';
+        const uint8_t *glyph = oled_font5x7[c - 0x20];
+        for (int col = 0; col < 5; col++) {
+            for (int row = 0; row < 7; row++) {
+                if (glyph[col] & (1 << row)) {
+                    for (int dx = 0; dx < scale; dx++) {
+                        for (int dy = 0; dy < scale; dy++) {
+                            oled_pixel(x + col * scale + dx, y + row * scale + dy, true);
+                        }
+                    }
+                }
+            }
+        }
+        x += 6 * scale;
+    }
+    return x;
+}
+
+int oled_text_width(const char *s, int scale)
+{
+    int n = (int)strlen(s);
+    return n ? n * 6 * scale - scale : 0;   // no trailing spacing column
+}
+
+esp_err_t oled_show(void)
+{
+    return esp_lcd_panel_draw_bitmap(s_panel, 0, 0, OLED_WIDTH, OLED_HEIGHT, s_fb);
+}
+
+esp_err_t oled_power(bool on)
+{
+    return esp_lcd_panel_disp_on_off(s_panel, on);
+}

@@ -7,6 +7,8 @@
 #define BOARD_LED_GPIO     CONFIG_BOARD_LED_GPIO
 #define BOARD_EXT_LED_GPIO CONFIG_BOARD_EXT_LED_GPIO
 #define BOARD_PIR_GPIO     CONFIG_BOARD_PIR_GPIO
+#define BOARD_I2C_SDA_GPIO CONFIG_BOARD_I2C_SDA_GPIO
+#define BOARD_I2C_SCL_GPIO CONFIG_BOARD_I2C_SCL_GPIO
 
 // Configure the onboard and external LED pins as outputs, initially off.
 void board_leds_init(void);

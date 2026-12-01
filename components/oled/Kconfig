@@ -1,0 +1,17 @@
+menu "OLED display"
+
+    config OLED_I2C_ADDR
+        hex "I2C address"
+        default 0x3C
+        help
+            7-bit I2C address of the SSD1306. Most 0.96" modules use 0x3C; some use 0x3D.
+
+    config OLED_WIDTH
+        int "Width in pixels"
+        default 128
+
+    config OLED_HEIGHT
+        int "Height in pixels (64 or 32)"
+        default 64
+
+endmenu

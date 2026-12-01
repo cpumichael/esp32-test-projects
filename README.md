@@ -5,6 +5,7 @@ Small [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) apps for an Ai-Thi
 | App | What it does |
 |---|---|
 | [`hello_world/`](hello_world/) | Prints `Hello world!` and chip info, then blinks the LEDs once per second |
+| [`oled_demo/`](oled_demo/) | Boot animation on a 0.96" SSD1306 OLED, then flashes the screen white/black every second |
 | [`pir_led/`](pir_led/) | Lights the LEDs while an HC-SR501 PIR sensor detects motion, and shows the status on a web page over Wi-Fi |
 
 ## Requirements
@@ -48,6 +49,8 @@ Pins are set in `idf.py -C <app> menuconfig` → **Board pins**. The defaults ar
 | Onboard LED | 2 | Blue LED; tested on the Ai-Thinker ESP-32S board |
 | External LED | 26 | Optional; set to -1 if not wired |
 | PIR sensor OUT | 27 | Used by `pir_led` |
+| I2C SDA | 21 | OLED display (`oled_demo`) |
+| I2C SCL | 22 | OLED display (`oled_demo`) |
 
 ## hello_world
 Output captured from the real board:
@@ -58,6 +61,29 @@ I (246) hello: tick 0 (LED on)
 I (1246) hello: tick 1 (LED off)
 ...
 ```
+
+## oled_demo
+Based on Project 10 of the ESP32 Basic Starter Kit guide. It uses ESP-IDF's built-in SSD1306 driver (`esp_lcd`) plus a small shared framebuffer and 5×7 font in `components/oled`, instead of the Adafruit libraries.
+
+### Wiring
+| OLED | ESP32 |
+|---|---|
+| **VIN** (or VCC) | **3.3V**, not 5 V |
+| GND | GND |
+| SCL | GPIO22 |
+| SDA | GPIO21 |
+
+On boot, a rectangle grows from the centre to the edge, then **ESP32 / OLED OK** shows for 2 s. After that the whole screen alternates white and black every second, and the onboard LED follows it.
+
+Expected output:
+```
+I (379) oled: SSD1306 128x64 ready at 0x3C
+I (379) oled_demo: Boot intro
+I (3529) oled_demo: Flashing white/black every 1000 ms
+I (3549) oled_demo: white
+I (4569) oled_demo: black
+```
+If the display isn't found, the log says `OLED not found at 0x3C ...` and the LEDs blink fast. The I2C address (0x3C, or 0x3D on some modules) and the size are in `idf.py -C oled_demo menuconfig` → **OLED display**.
 
 ## pir_led
 Based on Project 4 of the ESP32 Basic Starter Kit guide, with an LED instead of the buzzer.
@@ -124,13 +150,16 @@ I (...) pir: Motion ended (lasted 3.1 s)
 | `No SSID configured` in the log | `secrets.defaults` is missing or the values aren't in double quotes. Fix it, then `rm pir_led/sdkconfig` and rebuild |
 | Wi-Fi keeps retrying (`Disconnected (reason N)`) | Wrong password, or the network is 5 GHz only. Some routers' "band steering"/"smart connect" settings need turning off for 2.4 GHz devices |
 | `pir.local` doesn't open | The first `.local` lookup can take a few seconds; retry. Otherwise use the IP address from the serial log |
+| `OLED not found at 0x3C` / LEDs blinking fast in `oled_demo` | Check that SDA→GPIO21 and SCL→GPIO22 aren't swapped and VIN is on 3.3V. Some modules use address 0x3D (menuconfig → OLED display) |
 | `phy_init: failed to load RF calibration data` on first boot | Harmless; the board calibrates the radio once and saves the result |
 
 ## Project layout
 ```
 components/board/    shared code: pin config (Kconfig), LED helpers, chip info
 components/wifi/     shared code: Wi-Fi station with auto-reconnect, mDNS hostname
+components/oled/     shared code: SSD1306 OLED over I2C, 1-bit framebuffer, 5x7 font
 hello_world/         hello world app (CMakeLists.txt, sdkconfig.defaults, main/)
+oled_demo/           OLED boot intro + white/black flash
 pir_led/             PIR → LED app + web server (main/web.c, main/index.html)
 secrets.defaults     your Wi-Fi credentials (git-ignored; copy from secrets.defaults.example)
 AGENTS.md            notes for AI coding agents (CLAUDE.md imports it)
