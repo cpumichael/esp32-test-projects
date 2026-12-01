@@ -4,6 +4,7 @@ Small [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) apps for an Ai-Thi
 
 | App | What it does |
 |---|---|
+| [`adc_oled/`](adc_oled/) | Displays the GPIO36 analog input as a raw ADC count and horizontal bar on the SSD1306 OLED |
 | [`hello_world/`](hello_world/) | Prints `Hello world!` and chip info, then blinks the LEDs once per second |
 | [`oled_demo/`](oled_demo/) | Boot animation on a 0.96" SSD1306 OLED, then flashes the screen white/black every second |
 | [`pir_led/`](pir_led/) | Lights the LEDs while an HC-SR501 PIR sensor detects motion, and shows the status on a web page over Wi-Fi |
@@ -49,8 +50,12 @@ Pins are set in `idf.py -C <app> menuconfig` → **Board pins**. The defaults ar
 | Onboard LED | 2 | Blue LED; tested on the Ai-Thinker ESP-32S board |
 | External LED | 26 | Optional; set to -1 if not wired |
 | PIR sensor OUT | 27 | Used by `pir_led` |
-| I2C SDA | 21 | OLED display (`oled_demo`) |
-| I2C SCL | 22 | OLED display (`oled_demo`) |
+| Analog input | 36 | Used by `adc_oled`. May be marked VP on the board |
+| I2C SDA | 21 | OLED display |
+| I2C SCL | 22 | OLED display |
+
+## adc_oled
+Connect the analog signal to GPIO36 and share ground with the ESP32. Use the same [OLED wiring](#wiring) as `oled_demo`. The screen updates every 100 ms with an average of 16 readings. Both the number and the bar show raw 12-bit ADC counts, with an empty bar at `0` and a full bar at `4095`.
 
 ## hello_world
 Output captured from the real board:

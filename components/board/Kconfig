@@ -23,6 +23,14 @@ menu "Board pins"
         help
             GPIO connected to the HC-SR501 OUT pin (HIGH while motion is detected).
 
+    config BOARD_ADC_GPIO
+        int "Analog input GPIO"
+        range 0 39
+        default 36
+        help
+            ADC-capable GPIO connected to the analog input. On the ESP32,
+            GPIO36 is ADC1 channel 0 and may be marked VP or SENSOR_VP.
+
     config BOARD_I2C_SDA_GPIO
         int "I2C SDA GPIO"
         range 0 33
