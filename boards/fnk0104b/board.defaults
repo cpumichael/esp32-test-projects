@@ -1,11 +1,13 @@
 # Freenove FNK0104B: ESP32-S3 (Xtensa dual-core) with a built-in ILI9341 touch display.
-# TODO: pins below are placeholders until confirmed from the FNK0104B documentation;
+# TODO: pins other than the onboard LED are placeholders until confirmed from the FNK0104B documentation;
 # the display/touch pins are fixed by the board, so free GPIOs must be chosen around them.
 CONFIG_IDF_TARGET="esp32s3"
-CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# 16 MB flash and 8 MB octal PSRAM (detected on the board; PSRAM not enabled yet)
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_BOARD_NAME="Freenove FNK0104B (ESP32-S3 + ILI9341)"
-# Onboard LED unknown: none until confirmed, so we never drive a pin that may belong to the display.
-CONFIG_BOARD_LED_TYPE_NONE=y
+# Onboard LED: one WS2812 RGB LED (GRB) on the back, GPIO42 (from the Freenove WS2812 example sketch).
+CONFIG_BOARD_LED_TYPE_WS2812=y
+CONFIG_BOARD_LED_GPIO=42
 CONFIG_BOARD_EXT_LED_GPIO=-1
 # Inputs/I2C only used by pir_led, adc_oled and the OLED apps; unconfirmed.
 CONFIG_BOARD_PIR_GPIO=4

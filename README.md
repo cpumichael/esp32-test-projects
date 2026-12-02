@@ -7,13 +7,13 @@ Small [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) apps for several E
 |---|---|---|---|
 | Ai-Thinker ESP-32S | `esp32s` | ESP32 (Xtensa, 2 cores) | Tested; pins confirmed |
 | ESP32-C6 | `esp32c6` | ESP32-C6 (RISC-V, 1 core) | Pins are DevKitC-1 proposals, to confirm |
-| Freenove FNK0104B | `fnk0104b` | ESP32-S3 (Xtensa, 2 cores) + ILI9341 touch display | Pins to confirm from the Freenove docs; LEDs disabled until then |
+| Freenove FNK0104B | `fnk0104b` | ESP32-S3 (Xtensa, 2 cores) + ILI9341 touch display | RGB LED confirmed (GPIO42); other pins to confirm from the Freenove docs |
 
 Pins per board (from `boards/<profile>/board.defaults`):
 
 | Function | esp32s | esp32c6 | fnk0104b |
 |---|---|---|---|
-| Onboard LED | 2 (plain blue) | 8 (WS2812 RGB) | none (until confirmed) |
+| Onboard LED | 2 (plain blue) | 8 (WS2812 RGB) | 42 (WS2812 RGB, on the back) |
 | External LED | 26 | 19 | none (until confirmed) |
 | PIR sensor OUT | 27 | 18 | 4 |
 | Analog input | 36 (marked VP) | 2 | 1 |
@@ -44,7 +44,7 @@ Use `./idf.sh <board> <app> <idf.py commands>` from the repo root:
 ```
 Each app and board pair has its own build folder (`<app>/build-<board>/`) and config (`<app>/sdkconfig.<board>`), so builds never interfere with each other. The chip target comes from the board profile, so there's no `set-target` step. Press **Ctrl-]** to exit the monitor.
 
-`./idf.sh` just runs `idf.py -C <app> -B <app>/build-<board> -DBOARD=<board> ...`, so any `idf.py` command works (`menuconfig`, `size`, `fullclean`, ...).
+`./idf.sh` runs `idf.py -C <app> -B <app>/build-<board> -DBOARD=<board> -DIDF_TARGET=<chip> -DSDKCONFIG=<app>/sdkconfig.<board> ...`, so any `idf.py` command works (`menuconfig`, `size`, `fullclean`, ...). Don't call `idf.py` directly: it picks the chip before reading the board profile and would fall back to a plain ESP32 (the build stops with an error if that happens).
 
 **Finding the port:** run `ls /dev/cu.*` with the board plugged in.
 - ESP32-S (USB-UART chip): `/dev/cu.usbserial-0001` on the development Mac (CH340 boards show `/dev/cu.wchusbserial-XXXX`).

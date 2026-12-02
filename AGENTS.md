@@ -3,7 +3,7 @@
 ESP-IDF apps for several boards. Each app is a standalone ESP-IDF project, they share code through `components/`, and every app builds for every board profile in `boards/`:
 - `esp32s`: Ai-Thinker ESP-32S (classic ESP32, Xtensa dual-core, rev v3.1, 4 MB). Tested; pins confirmed.
 - `esp32c6`: ESP32-C6 (RISC-V single-core). Pins are DevKitC-1 proposals, not yet confirmed on hardware.
-- `fnk0104b`: Freenove FNK0104B, ESP32-S3 (Xtensa dual-core) with a built-in ILI9341 SPI touch display. Pins not yet confirmed: the onboard LED is set to none and the external LED to -1 so no display pin gets driven; the other pins are placeholders.
+- `fnk0104b`: Freenove FNK0104B, ESP32-S3 rev v0.2 (Xtensa dual-core, 16 MB flash, 8 MB octal PSRAM not yet enabled) with a built-in ILI9341 SPI touch display, on `/dev/cu.usbmodem1101` (native USB). Tested with hello_world. Onboard LED: WS2812 on GPIO42 (from Freenove's example). External LED is -1 so no display pin gets driven; PIR/ADC/I2C pins are placeholders.
 
 ## Environment
 - ESP-IDF v6.1.1, `idf.py` on `$PATH` once the IDF environment is loaded in the shell (`$IDF_PATH` = `~/.espressif/v6.1.1/esp-idf`).
@@ -11,7 +11,7 @@ ESP-IDF apps for several boards. Each app is a standalone ESP-IDF project, they 
 - Serial ports: ESP-32S `/dev/cu.usbserial-0001` (CP2102). C6/S3 native USB `/dev/cu.usbmodem*`; DevKitC UART port `/dev/cu.usbserial-*`.
 
 ## Commands (run from repo root; `./idf.sh list` shows boards and apps)
-- Always go through `./idf.sh <board> <app> <idf.py args>`, which runs `idf.py -C <app> -B <app>/build-<board> -DBOARD=<board> ...`. Plain `idf.py -C <app>` would build the default board (`esp32s`) into `<app>/build`, which is not the per-board layout.
+- Always go through `./idf.sh <board> <app> <idf.py args>`, which runs `idf.py -C <app> -B <app>/build-<board> -DBOARD=<board> -DIDF_TARGET=<target from board.defaults> -DSDKCONFIG=<app>/sdkconfig.<board> ...`. The explicit target matters: `idf.py` resolves the chip **before** CMake runs, from `<app>/sdkconfig` or `<app>/sdkconfig.defaults`, else the default esp32, so it never sees `board.defaults`. `app.cmake` fails the configure if `IDF_TARGET` differs from the board's target. Check a build's real chip with `grep IDF_TARGET:STRING <app>/build-<board>/CMakeCache.txt`.
 - Build: `./idf.sh <board> <app> build`; every app × board: `./idf.sh all build` (logs in `$TMPDIR/idf-sh-logs/`)
 - Flash: `./idf.sh <board> <app> flash -p <port>`
 - Monitor (interactive, needs a TTY): `./idf.sh <board> <app> monitor -p <port>` (exit with Ctrl-])

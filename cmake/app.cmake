@@ -25,7 +25,19 @@ if(NOT EXISTS "${BOARD_DEFAULTS}")
     file(GLOB _boards RELATIVE "${REPO_ROOT}/boards" "${REPO_ROOT}/boards/*")
     message(FATAL_ERROR "Unknown board '${BOARD}'. Available: ${_boards}")
 endif()
-message(STATUS "Board profile: ${BOARD}")
+file(STRINGS "${BOARD_DEFAULTS}" _t REGEX "^CONFIG_IDF_TARGET=")
+string(REGEX REPLACE "^CONFIG_IDF_TARGET=\"(.*)\"$" "\\1" BOARD_TARGET "${_t}")
+if(NOT BOARD_TARGET)
+    message(FATAL_ERROR "boards/${BOARD}/board.defaults has no CONFIG_IDF_TARGET")
+endif()
+# idf.py may have chosen a target on its own (e.g. the default esp32) before CMake runs.
+if(DEFINED IDF_TARGET AND NOT "${IDF_TARGET}" STREQUAL "" AND NOT "${IDF_TARGET}" STREQUAL "${BOARD_TARGET}")
+    message(FATAL_ERROR "Board '${BOARD}' needs target ${BOARD_TARGET}, but this build is configured for "
+                        "'${IDF_TARGET}'. Use ./idf.sh (it passes the right target), or delete "
+                        "${CMAKE_BINARY_DIR} and ${CMAKE_SOURCE_DIR}/sdkconfig.${BOARD}.")
+endif()
+set(IDF_TARGET "${BOARD_TARGET}")
+message(STATUS "Board profile: ${BOARD} (target ${BOARD_TARGET})")
 
 set(SDKCONFIG "${APP_DIR}/sdkconfig.${BOARD}")
 

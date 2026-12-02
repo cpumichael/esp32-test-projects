@@ -5,16 +5,27 @@
 #   ./idf.sh all build [board...]             build every app for every (or the given) board, print a matrix
 #   ./idf.sh list                             list boards and apps
 #
+# Runs: idf.py -C <app> -B <app>/build-<board> -DBOARD=<board> -DIDF_TARGET=<board target> -DSDKCONFIG=<app>/sdkconfig.<board>
+#
 # Boards are directories under boards/; apps are directories whose CMakeLists.txt includes cmake/app.cmake.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 boards() { (cd boards && ls -d */ | tr -d /); }
+
+# idf.py picks the chip before CMake runs (from <app>/sdkconfig or the default esp32),
+# so the board's target and per-board sdkconfig must be passed explicitly.
+board_target() { sed -n 's/^CONFIG_IDF_TARGET="\(.*\)"$/\1/p' "boards/$1/board.defaults"; }
+idf_for() {  # idf_for <board> <app> <idf.py args...>
+    local b="$1" a="$2"; shift 2
+    idf.py -C "$a" -B "$a/build-$b" -DBOARD="$b" -DIDF_TARGET="$(board_target "$b")" \
+        -DSDKCONFIG="$ROOT/$a/sdkconfig.$b" "$@"
+}
 apps() { grep -l 'cmake/app.cmake' */CMakeLists.txt 2>/dev/null | xargs -n1 dirname; }
 
 usage() {
-    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
     echo; echo "Boards: $(boards | tr '\n' ' ')"; echo "Apps:   $(apps | tr '\n' ' ')"
     exit "${1:-1}"
 }
@@ -36,7 +47,7 @@ case "$1" in
             printf '%-14s' "$a"
             for b in $sel_boards; do
                 log="$logdir/$a-$b.log"
-                if idf.py -C "$a" -B "$a/build-$b" -DBOARD="$b" build >"$log" 2>&1; then
+                if idf_for "$b" "$a" build >"$log" 2>&1; then
                     printf '%-10s' ok
                 else
                     printf '%-10s' FAIL; failed=1
@@ -52,4 +63,4 @@ esac
 board="$1"; app="$2"; shift 2
 [ -f "boards/$board/board.defaults" ] || { echo "Unknown board '$board'. Boards: $(boards | tr '\n' ' ')" >&2; exit 1; }
 [ -f "$app/CMakeLists.txt" ] || { echo "Unknown app '$app'. Apps: $(apps | tr '\n' ' ')" >&2; exit 1; }
-exec idf.py -C "$app" -B "$app/build-$board" -DBOARD="$board" "$@"
+idf_for "$board" "$app" "$@"
