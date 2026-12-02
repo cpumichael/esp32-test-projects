@@ -2,7 +2,7 @@
 
 ESP-IDF apps for several boards. Each app is a standalone ESP-IDF project, they share code through `components/`, and every app builds for every board profile in `boards/`:
 - `esp32s`: Ai-Thinker ESP-32S (classic ESP32, Xtensa dual-core, rev v3.1, 4 MB). Tested; pins confirmed.
-- `esp32c6`: ESP32-C6 (RISC-V single-core). Pins are DevKitC-1 proposals, not yet confirmed on hardware.
+- `xiao_esp32c6`: Seeed Studio XIAO ESP32-C6 (RISC-V single-core, 4 MB flash) with an active-low GPIO15 user LED. Native USB uses `/dev/cu.usbmodem*`.
 - `fnk0104b`: Freenove FNK0104B, ESP32-S3 rev v0.2 (Xtensa dual-core, 16 MB flash, 8 MB octal PSRAM not yet enabled) with a built-in ILI9341 SPI touch display, on `/dev/cu.usbmodem1101` (native USB). Tested with hello_world. Onboard LED: WS2812 on GPIO42 (from Freenove's example). External LED is -1 so no display pin gets driven; PIR/ADC/I2C pins are placeholders.
 
 ## Environment

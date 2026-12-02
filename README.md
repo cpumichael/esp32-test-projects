@@ -6,18 +6,18 @@ Small [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) apps for several E
 | Board | Profile | Chip | Status |
 |---|---|---|---|
 | Ai-Thinker ESP-32S | `esp32s` | ESP32 (Xtensa, 2 cores) | Tested; pins confirmed |
-| ESP32-C6 | `esp32c6` | ESP32-C6 (RISC-V, 1 core) | Pins are DevKitC-1 proposals, to confirm |
+| Seeed Studio XIAO ESP32-C6 | `xiao_esp32c6` | ESP32-C6 (RISC-V, 1 core) | GPIO15 user LED, active low |
 | Freenove FNK0104B | `fnk0104b` | ESP32-S3 (Xtensa, 2 cores) + ILI9341 touch display | RGB LED, LCD, and touch tested |
 
 Pins per board (from `boards/<profile>/board.defaults`):
 
-| Function | esp32s | esp32c6 | fnk0104b |
+| Function | esp32s | xiao_esp32c6 | fnk0104b |
 |---|---|---|---|
-| Onboard LED | 2 (plain blue) | 8 (WS2812 RGB) | 42 (WS2812 RGB, on the back) |
-| External LED | 26 | 19 | none |
-| PIR sensor OUT | 27 | 18 | 21 (breakout unconfirmed) |
-| Analog input | 36 (marked VP) | 2 | 9 (battery voltage divider) |
-| I2C SDA / SCL | 21 / 22 | 6 / 7 | 16 / 15 (shared by touch and audio codec) |
+| Onboard LED | 2 (plain blue) | 15 (active low) | 42 (WS2812 RGB, on the back) |
+| External LED | 26 | none | none |
+| PIR sensor OUT | 27 | 21 (D3) | 21 (breakout unconfirmed) |
+| Analog input | 36 (marked VP) | 2 (D2) | 9 (battery voltage divider) |
+| I2C SDA / SCL | 21 / 22 | 22 / 23 (D4 / D5) | 16 / 15 (shared by touch and audio codec) |
 
 To change a board's pins or LED type (`CONFIG_BOARD_LED_TYPE_NONE` / `_GPIO` / `_WS2812`), edit its `board.defaults`, delete `<app>/sdkconfig.<profile>`, and rebuild. To add a board, add a new `boards/<profile>/board.defaults`; nothing else changes.
 
@@ -39,7 +39,7 @@ Use `./idf.sh <board> <app> <idf.py commands>` from the repo root:
 ```sh
 ./idf.sh esp32s pir_led build
 ./idf.sh esp32s pir_led flash monitor -p /dev/cu.usbserial-0001
-./idf.sh esp32c6 hello_world build flash monitor -p /dev/cu.usbmodem1101
+./idf.sh xiao_esp32c6 hello_world build flash monitor -p /dev/cu.usbmodem1101
 ./idf.sh all build          # every app for every board, prints a pass/fail table
 ./idf.sh list               # boards and apps
 ```

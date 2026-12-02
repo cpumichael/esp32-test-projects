@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build/flash an app for a board profile with a per-board build dir and sdkconfig.
 #
-#   ./idf.sh <board> <app> <idf.py args...>   e.g. ./idf.sh esp32c6 hello_world build flash monitor -p /dev/cu.usbmodem1101
+#   ./idf.sh <board> <app> <idf.py args...>   e.g. ./idf.sh xiao_esp32c6 hello_world build flash monitor -p /dev/cu.usbmodem1101
 #   ./idf.sh all build [board...]             build every app for every (or the given) board, print a matrix
 #   ./idf.sh list                             list boards and apps
 #

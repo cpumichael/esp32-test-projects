@@ -16,6 +16,8 @@
 #define BOARD_ADC_GPIO     CONFIG_BOARD_ADC_GPIO
 #define BOARD_I2C_SDA_GPIO CONFIG_BOARD_I2C_SDA_GPIO
 #define BOARD_I2C_SCL_GPIO CONFIG_BOARD_I2C_SCL_GPIO
+#define BOARD_RF_ENABLE_GPIO CONFIG_BOARD_RF_ENABLE_GPIO
+#define BOARD_RF_SELECT_GPIO CONFIG_BOARD_RF_SELECT_GPIO
 
 // Optional built-in display / touch (only boards whose profile enables them).
 #if CONFIG_BOARD_LCD_ILI9341
@@ -39,6 +41,9 @@ void board_leds_init(void);
 
 // Turn all configured LEDs on or off together.
 void board_leds_set(bool on);
+
+// Select the onboard antenna on boards with an RF switch.
+void board_radio_init(void);
 
 // Log board name, chip model, core count, revision and flash size.
 void board_log_chip_info(void);

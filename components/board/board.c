@@ -15,6 +15,13 @@ static const char *TAG = "board";
 
 static bool s_led_ok;      // onboard LED initialised
 static bool s_ext_led_ok;  // external LED initialised
+#if CONFIG_BOARD_LED_TYPE_GPIO
+#ifdef CONFIG_BOARD_LED_ACTIVE_LOW
+static const bool s_led_active_low = true;
+#else
+static const bool s_led_active_low = false;
+#endif
+#endif
 #if CONFIG_BOARD_LED_TYPE_WS2812
 static led_strip_handle_t s_strip;
 #endif
@@ -32,18 +39,18 @@ static bool pin_ok(int pin, const char *what)
     return true;
 }
 
-static void gpio_led_init(int pin)
+static void gpio_output_init(int pin, bool level)
 {
     gpio_reset_pin(pin);
+    gpio_set_level(pin, level);
     gpio_set_direction(pin, GPIO_MODE_OUTPUT);
-    gpio_set_level(pin, 0);
 }
 
 void board_leds_init(void)
 {
 #if CONFIG_BOARD_LED_TYPE_GPIO
     if (pin_ok(BOARD_LED_GPIO, "Onboard LED")) {
-        gpio_led_init(BOARD_LED_GPIO);
+        gpio_output_init(BOARD_LED_GPIO, s_led_active_low);
         s_led_ok = true;
     }
 #elif CONFIG_BOARD_LED_TYPE_WS2812
@@ -68,7 +75,7 @@ void board_leds_init(void)
     }
 #endif
     if (pin_ok(BOARD_EXT_LED_GPIO, "External LED")) {
-        gpio_led_init(BOARD_EXT_LED_GPIO);
+        gpio_output_init(BOARD_EXT_LED_GPIO, false);
         s_ext_led_ok = true;
     }
 }
@@ -77,7 +84,7 @@ void board_leds_set(bool on)
 {
     if (s_led_ok) {
 #if CONFIG_BOARD_LED_TYPE_GPIO
-        gpio_set_level(BOARD_LED_GPIO, on);
+        gpio_set_level(BOARD_LED_GPIO, on != s_led_active_low);
 #elif CONFIG_BOARD_LED_TYPE_WS2812
         if (on) {
             led_strip_set_pixel(s_strip, 0, WS2812_LEVEL, WS2812_LEVEL, WS2812_LEVEL);
@@ -89,6 +96,15 @@ void board_leds_set(bool on)
     }
     if (s_ext_led_ok) {
         gpio_set_level(BOARD_EXT_LED_GPIO, on);
+    }
+}
+
+void board_radio_init(void)
+{
+    if (pin_ok(BOARD_RF_ENABLE_GPIO, "RF switch enable") &&
+        pin_ok(BOARD_RF_SELECT_GPIO, "RF antenna select")) {
+        gpio_output_init(BOARD_RF_ENABLE_GPIO, false);
+        gpio_output_init(BOARD_RF_SELECT_GPIO, false);
     }
 }
 

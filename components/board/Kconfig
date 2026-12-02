@@ -25,6 +25,11 @@ menu "Board"
         range 0 48
         default 2
 
+    config BOARD_LED_ACTIVE_LOW
+        bool "Onboard GPIO LED is active low"
+        depends on BOARD_LED_TYPE_GPIO
+        default n
+
     config BOARD_EXT_LED_GPIO
         int "External LED GPIO (-1 = none)"
         range -1 48
@@ -54,6 +59,20 @@ menu "Board"
         int "I2C SCL GPIO"
         range 0 48
         default 22
+
+    config BOARD_RF_ENABLE_GPIO
+        int "RF switch enable GPIO (-1 = none)"
+        range -1 48
+        default -1
+        help
+            Drive low to enable the antenna switch.
+
+    config BOARD_RF_SELECT_GPIO
+        int "RF antenna select GPIO (-1 = none)"
+        range -1 48
+        default -1
+        help
+            Drive low to select the onboard antenna.
 
     config BOARD_LCD_ILI9341
         bool "Built-in ILI9341 SPI LCD"
