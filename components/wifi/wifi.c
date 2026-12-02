@@ -1,5 +1,6 @@
 #include <inttypes.h>
 #include <string.h>
+#include "board.h"
 #include "wifi.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -75,6 +76,7 @@ void wifi_start(void)
     esp_netif_t *netif = esp_netif_create_default_wifi_sta();
     esp_netif_set_hostname(netif, CONFIG_WIFI_HOSTNAME);
 
+    board_radio_init();
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
 
@@ -96,7 +98,7 @@ void wifi_start(void)
     ESP_ERROR_CHECK(esp_wifi_start());
 
     start_mdns();
-    ESP_LOGI(TAG, "Connecting to \"%s\"...", CONFIG_WIFI_SSID);
+    ESP_LOGI(TAG, "Connecting to the configured Wi-Fi network");
 }
 
 bool wifi_is_connected(void)
