@@ -7,17 +7,17 @@ Small [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) apps for several E
 |---|---|---|---|
 | Ai-Thinker ESP-32S | `esp32s` | ESP32 (Xtensa, 2 cores) | Tested; pins confirmed |
 | ESP32-C6 | `esp32c6` | ESP32-C6 (RISC-V, 1 core) | Pins are DevKitC-1 proposals, to confirm |
-| Freenove FNK0104B | `fnk0104b` | ESP32-S3 (Xtensa, 2 cores) + ILI9341 touch display | RGB LED confirmed (GPIO42); other pins to confirm from the Freenove docs |
+| Freenove FNK0104B | `fnk0104b` | ESP32-S3 (Xtensa, 2 cores) + ILI9341 touch display | RGB LED, LCD, and touch tested |
 
 Pins per board (from `boards/<profile>/board.defaults`):
 
 | Function | esp32s | esp32c6 | fnk0104b |
 |---|---|---|---|
 | Onboard LED | 2 (plain blue) | 8 (WS2812 RGB) | 42 (WS2812 RGB, on the back) |
-| External LED | 26 | 19 | none (until confirmed) |
-| PIR sensor OUT | 27 | 18 | 4 |
-| Analog input | 36 (marked VP) | 2 | 1 |
-| I2C SDA / SCL (OLED) | 21 / 22 | 6 / 7 | 8 / 9 |
+| External LED | 26 | 19 | none |
+| PIR sensor OUT | 27 | 18 | 21 (breakout unconfirmed) |
+| Analog input | 36 (marked VP) | 2 | 9 (battery voltage divider) |
+| I2C SDA / SCL | 21 / 22 | 6 / 7 | 16 / 15 (shared by touch and audio codec) |
 
 To change a board's pins or LED type (`CONFIG_BOARD_LED_TYPE_NONE` / `_GPIO` / `_WS2812`), edit its `board.defaults`, delete `<app>/sdkconfig.<profile>`, and rebuild. To add a board, add a new `boards/<profile>/board.defaults`; nothing else changes.
 
@@ -25,6 +25,7 @@ To change a board's pins or LED type (`CONFIG_BOARD_LED_TYPE_NONE` / `_GPIO` / `
 |---|---|
 | [`adc_oled/`](adc_oled/) | Displays the GPIO36 analog input as a raw ADC count and horizontal bar on the SSD1306 OLED |
 | [`hello_world/`](hello_world/) | Prints `Hello world!` and chip info, then blinks the LEDs once per second |
+| [`lcd_demo/`](lcd_demo/) | Shows a color test on the FNK0104B, then opens a drawing canvas on the first tap. BOOT clears the canvas. |
 | [`oled_demo/`](oled_demo/) | Boot animation on a 0.96" SSD1306 OLED, then flashes the screen white/black every second |
 | [`pir_led/`](pir_led/) | Lights the LEDs while an HC-SR501 PIR sensor detects motion, and shows the status on a web page over Wi-Fi |
 
@@ -87,7 +88,7 @@ I (1246) hello: tick 1 (LED off)
 ```
 
 ## oled_demo
-Based on Project 10 of the ESP32 Basic Starter Kit guide. It uses ESP-IDF's built-in SSD1306 driver (`esp_lcd`) plus a small shared framebuffer and 5×7 font in `components/oled`, instead of the Adafruit libraries.
+Based on Project 10 of the ESP32 Basic Starter Kit guide. It uses ESP-IDF's built-in SSD1306 driver (`esp_lcd`), a framebuffer in `components/oled`, and the shared 5×7 font in `components/font`.
 
 ### Wiring
 | OLED | ESP32 |

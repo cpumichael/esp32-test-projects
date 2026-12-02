@@ -17,6 +17,22 @@
 #define BOARD_I2C_SDA_GPIO CONFIG_BOARD_I2C_SDA_GPIO
 #define BOARD_I2C_SCL_GPIO CONFIG_BOARD_I2C_SCL_GPIO
 
+// Optional built-in display / touch (only boards whose profile enables them).
+#if CONFIG_BOARD_LCD_ILI9341
+#define BOARD_LCD_SCLK_GPIO CONFIG_BOARD_LCD_SCLK_GPIO
+#define BOARD_LCD_MOSI_GPIO CONFIG_BOARD_LCD_MOSI_GPIO
+#define BOARD_LCD_MISO_GPIO CONFIG_BOARD_LCD_MISO_GPIO
+#define BOARD_LCD_CS_GPIO   CONFIG_BOARD_LCD_CS_GPIO
+#define BOARD_LCD_DC_GPIO   CONFIG_BOARD_LCD_DC_GPIO
+#define BOARD_LCD_RST_GPIO  CONFIG_BOARD_LCD_RST_GPIO
+#define BOARD_LCD_BL_GPIO   CONFIG_BOARD_LCD_BL_GPIO
+#define BOARD_LCD_SPI_HZ    CONFIG_BOARD_LCD_SPI_HZ
+#endif
+#if CONFIG_BOARD_TOUCH_FT6336
+#define BOARD_TOUCH_INT_GPIO CONFIG_BOARD_TOUCH_INT_GPIO
+#define BOARD_TOUCH_RST_GPIO CONFIG_BOARD_TOUCH_RST_GPIO
+#endif
+
 // Configure the onboard LED (plain GPIO or WS2812, per the board profile) and
 // the external LED, initially off. Invalid pins are logged and skipped.
 void board_leds_init(void);

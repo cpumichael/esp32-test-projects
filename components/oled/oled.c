@@ -1,5 +1,6 @@
 #include <string.h>
 #include "oled.h"
+#include "font5x7.h"
 #include "board.h"
 #include "driver/i2c_master.h"
 #include "esp_lcd_panel_io.h"
@@ -17,7 +18,6 @@ static const char *TAG = "oled";
 // (including I2C addresses). Use this to compare estimated wire costs.
 #define OLED_WRITE_OVERHEAD_BYTES 12
 
-extern const uint8_t oled_font5x7[][5];   // font5x7.c, ASCII 0x20..0x7E
 
 // SSD1306 page layout: byte (x + W * (y / 8)), bit (y % 8); bit set = pixel lit.
 static uint8_t s_fb[OLED_WIDTH * OLED_PAGE_COUNT];
@@ -193,9 +193,7 @@ int oled_text(int x, int y, const char *s, int scale)
 {
     if (scale < 1) scale = 1;
     for (; *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c < 0x20 || c > 0x7E) c = '?';
-        const uint8_t *glyph = oled_font5x7[c - 0x20];
+        const uint8_t *glyph = font5x7_glyph(*s);
         if (scale == 1) {
             oled_draw_glyph(x, y, glyph);
             x += 6;

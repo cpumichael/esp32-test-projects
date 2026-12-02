@@ -55,4 +55,62 @@ menu "Board"
         range 0 48
         default 22
 
+    config BOARD_LCD_ILI9341
+        bool "Built-in ILI9341 SPI LCD"
+        default n
+
+    if BOARD_LCD_ILI9341
+        config BOARD_LCD_SCLK_GPIO
+            int "LCD SPI SCLK GPIO"
+            range 0 48
+        config BOARD_LCD_MOSI_GPIO
+            int "LCD SPI MOSI GPIO"
+            range 0 48
+        config BOARD_LCD_MISO_GPIO
+            int "LCD SPI MISO GPIO (-1 = none)"
+            range -1 48
+            default -1
+        config BOARD_LCD_CS_GPIO
+            int "LCD chip select GPIO"
+            range 0 48
+        config BOARD_LCD_DC_GPIO
+            int "LCD data/command GPIO"
+            range 0 48
+        config BOARD_LCD_RST_GPIO
+            int "LCD reset GPIO (-1 = tied to board reset)"
+            range -1 48
+            default -1
+        config BOARD_LCD_BL_GPIO
+            int "LCD backlight GPIO (-1 = always on)"
+            range -1 48
+            default -1
+        config BOARD_LCD_BL_ACTIVE_HIGH
+            bool "Backlight is on when the pin is HIGH"
+            default y
+        config BOARD_LCD_SPI_HZ
+            int "LCD SPI clock (Hz)"
+            default 40000000
+        config BOARD_LCD_BGR
+            bool "Panel colour order is BGR"
+            default n
+        config BOARD_LCD_INVERT
+            bool "Invert panel colours"
+            default n
+    endif
+
+    config BOARD_TOUCH_FT6336
+        bool "Built-in FT6336U capacitive touch (on the board I2C pins)"
+        default n
+
+    if BOARD_TOUCH_FT6336
+        config BOARD_TOUCH_INT_GPIO
+            int "Touch interrupt GPIO (-1 = none)"
+            range -1 48
+            default -1
+        config BOARD_TOUCH_RST_GPIO
+            int "Touch reset GPIO (-1 = none)"
+            range -1 48
+            default -1
+    endif
+
 endmenu

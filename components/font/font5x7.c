@@ -1,8 +1,8 @@
-#include <stdint.h>
+#include "font5x7.h"
 
 // Classic 5x7 ASCII font (public domain), printable characters 0x20..0x7E.
 // Each glyph is 5 columns, left to right; bit 0 of each byte is the top row.
-const uint8_t oled_font5x7[][5] = {
+static const uint8_t s_font5x7[][5] = {
     {0x00, 0x00, 0x00, 0x00, 0x00}, // ' '
     {0x00, 0x00, 0x5F, 0x00, 0x00}, // !
     {0x00, 0x07, 0x00, 0x07, 0x00}, // "
@@ -100,5 +100,14 @@ const uint8_t oled_font5x7[][5] = {
     {0x08, 0x04, 0x08, 0x10, 0x08}, // ~
 };
 
-_Static_assert(sizeof(oled_font5x7) / sizeof(oled_font5x7[0]) == 0x7E - 0x20 + 1,
+_Static_assert(sizeof(s_font5x7) / sizeof(s_font5x7[0]) == 0x7E - 0x20 + 1,
                "font must cover ASCII 0x20..0x7E");
+
+const uint8_t *font5x7_glyph(char ch)
+{
+    unsigned char c = (unsigned char)ch;
+    if (c < FONT5X7_FIRST || c > FONT5X7_LAST) {
+        c = '?';
+    }
+    return s_font5x7[c - FONT5X7_FIRST];
+}
