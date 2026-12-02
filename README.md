@@ -1,6 +1,25 @@
 # esp32-test-projects
 
-Small [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) apps for an Ai-Thinker **ESP-32S** dev board (ESP-WROOM-32 equivalent, classic ESP32, 4 MB flash). Each app is its own ESP-IDF project, and they share board code in `components/board`.
+Small [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) apps for several ESP32 boards. Each app is its own ESP-IDF project. Apps share code in `components/`, and every app builds for every board: the board-specific settings (chip, flash, pins, LED type) live in one file per board under `boards/`.
+
+## Boards
+| Board | Profile | Chip | Status |
+|---|---|---|---|
+| Ai-Thinker ESP-32S | `esp32s` | ESP32 (Xtensa, 2 cores) | Tested; pins confirmed |
+| ESP32-C6 | `esp32c6` | ESP32-C6 (RISC-V, 1 core) | Pins are DevKitC-1 proposals, to confirm |
+| ESP32-S3 | `esp32s3` | ESP32-S3 (Xtensa, 2 cores) | Pins are DevKitC-1 proposals, to confirm |
+
+Pins per board (from `boards/<profile>/board.defaults`):
+
+| Function | esp32s | esp32c6 | esp32s3 |
+|---|---|---|---|
+| Onboard LED | 2 (plain blue) | 8 (WS2812 RGB) | 48 (WS2812 RGB; 38 on DevKitC-1 v1.1) |
+| External LED | 26 | 19 | 5 |
+| PIR sensor OUT | 27 | 18 | 4 |
+| Analog input | 36 (marked VP) | 2 | 1 |
+| I2C SDA / SCL (OLED) | 21 / 22 | 6 / 7 | 8 / 9 |
+
+To change a board's pins or LED type (`CONFIG_BOARD_LED_TYPE_NONE` / `_GPIO` / `_WS2812`), edit its `board.defaults`, delete `<app>/sdkconfig.<profile>`, and rebuild. To add a board, add a new `boards/<profile>/board.defaults`; nothing else changes.
 
 | App | What it does |
 |---|---|
@@ -11,18 +30,25 @@ Small [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) apps for an Ai-Thi
 
 ## Requirements
 - ESP-IDF v6.1.1 installed, with its environment loaded so `idf.py` is on your `PATH`
-- An ESP-32S dev board and a USB **data** cable (some cables only carry power)
-- USB-UART driver for your board's chip if macOS doesn't detect it (CP2102 or CH340)
+- One of the boards above and a USB **data** cable (some cables only carry power)
+- USB-UART driver if macOS doesn't detect the board (CP2102 or CH340; the C6 and S3 native USB ports need no driver)
 
 ## Build, flash, monitor
-Choose an app with `-C <app>`:
+Use `./idf.sh <board> <app> <idf.py commands>` from the repo root:
 ```sh
-idf.py -C pir_led build
-idf.py -C pir_led -p /dev/cu.usbserial-0001 flash monitor
+./idf.sh esp32s pir_led build
+./idf.sh esp32s pir_led flash monitor -p /dev/cu.usbserial-0001
+./idf.sh esp32c6 hello_world build flash monitor -p /dev/cu.usbmodem1101
+./idf.sh all build          # every app for every board, prints a pass/fail table
+./idf.sh list               # boards and apps
 ```
-Press **Ctrl-]** to exit the monitor. Each app has its own `build/` folder and `sdkconfig`, so the apps don't interfere with each other. On a fresh clone, run `idf.py -C <app> set-target esp32` once before the first build.
+Each app and board pair has its own build folder (`<app>/build-<board>/`) and config (`<app>/sdkconfig.<board>`), so builds never interfere with each other. The chip target comes from the board profile, so there's no `set-target` step. Press **Ctrl-]** to exit the monitor.
 
-**Finding the port:** run `ls /dev/cu.*` with the board plugged in. On the development Mac the board shows up as `/dev/cu.usbserial-0001`. Other machines or USB-UART chips may use a different name, such as `/dev/cu.wchusbserial-XXXX` for CH340.
+`./idf.sh` just runs `idf.py -C <app> -B <app>/build-<board> -DBOARD=<board> ...`, so any `idf.py` command works (`menuconfig`, `size`, `fullclean`, ...).
+
+**Finding the port:** run `ls /dev/cu.*` with the board plugged in.
+- ESP32-S (USB-UART chip): `/dev/cu.usbserial-0001` on the development Mac (CH340 boards show `/dev/cu.wchusbserial-XXXX`).
+- ESP32-C6 / ESP32-S3: the native USB port shows as `/dev/cu.usbmodemXXXX`. DevKitC boards also have a second USB connector with a USB-UART chip (`/dev/cu.usbserial-*`). Either one works for flashing, and the log appears on both.
 
 ## Serial console
 The apps log to the USB serial port at 115200 baud. To watch it, open a terminal where the ESP-IDF environment is loaded and run, from the repo root:
@@ -42,25 +68,18 @@ Opening the monitor resets the board, so you see the startup messages first.
 - **Use a real terminal.** The monitor needs a live keyboard, so it won't work when run from inside an AI coding agent such as Claude Code.
 - **Without ESP-IDF loaded,** macOS's built-in `screen` works too: `screen /dev/cu.usbserial-0001 115200`. To quit, press **Ctrl-A**, then **K**, then **Y**. You get plain text, without the crash decoding or reset shortcuts.
 
-## Pins
-Pins are set in `idf.py -C <app> menuconfig` → **Board pins**. The defaults are:
-
-| Function | GPIO | Notes |
-|---|---|---|
-| Onboard LED | 2 | Blue LED; tested on the Ai-Thinker ESP-32S board |
-| External LED | 26 | Optional; set to -1 if not wired |
-| PIR sensor OUT | 27 | Used by `pir_led` |
-| Analog input | 36 | Used by `adc_oled`. May be marked VP on the board |
-| I2C SDA | 21 | OLED display |
-| I2C SCL | 22 | OLED display |
+**Note:** the wiring tables below give the `esp32s` pins. For the other boards, use the matching row from the [Boards](#boards) pin table.
 
 ## adc_oled
 Connect the analog signal to GPIO36 and share ground with the ESP32. Use the same [OLED wiring](#wiring) as `oled_demo`. The screen updates every 100 ms with an average of 16 readings. Both the number and the bar show raw 12-bit ADC counts, with an empty bar at `0` and a full bar at `4095`.
 
 ## hello_world
-Output captured from the real board:
+The quickest check for a new board: the log shows the board name, chip, cores and flash even if the LED settings are wrong. On a WS2812 board the RGB LED blinks dim white. If no LED blinks, fix `CONFIG_BOARD_LED_*` in the board's `board.defaults`.
+
+Output captured from the ESP-32S:
 ```
 I (236) hello: Hello world!
+I (236) board: Board: Ai-Thinker ESP-32S
 I (236) board: Chip: esp32, 2 core(s), revision v3.1, 4 MB flash
 I (246) hello: tick 0 (LED on)
 I (1246) hello: tick 1 (LED off)
@@ -160,9 +179,9 @@ I (...) pir: Motion ended (lasted 3.1 s)
 | Flashing hangs at `Connecting...` | Hold **BOOT**, tap **EN**, release **BOOT** |
 | No new serial port appears | Install the CP2102/CH340 driver; try another USB cable |
 | `Resource busy` / port busy when flashing | Quit the serial monitor (or `screen`) first; see [Serial console](#serial-console) |
-| An LED doesn't light | Check its pin in menuconfig → Board pins; for the external LED, check polarity and the resistor |
+| An LED doesn't light | Check its type and pin in `boards/<board>/board.defaults` (an `is not a valid output` error in the log names the bad pin); for the external LED, check polarity and the resistor |
 | PIR LED never turns off | Wait for the warm-up to finish, then turn the time knob down |
-| `No SSID configured` in the log | `secrets.defaults` is missing or the values aren't in double quotes. Fix it, then `rm pir_led/sdkconfig` and rebuild |
+| `No SSID configured` in the log | `secrets.defaults` is missing or the values aren't in double quotes. Fix it, then `rm pir_led/sdkconfig.<board>` and rebuild |
 | Wi-Fi keeps retrying (`Disconnected (reason N)`) | Wrong password, or the network is 5 GHz only. Some routers' "band steering"/"smart connect" settings need turning off for 2.4 GHz devices |
 | `pir.local` doesn't open | The first `.local` lookup can take a few seconds; retry. Otherwise use the IP address from the serial log |
 | `OLED not found at 0x3C` / LEDs blinking fast in `oled_demo` | Check that SDA→GPIO21 and SCL→GPIO22 aren't swapped and VIN is on 3.3V. Some modules use address 0x3D (menuconfig → OLED display) |
@@ -170,9 +189,13 @@ I (...) pir: Motion ended (lasted 3.1 s)
 
 ## Project layout
 ```
-components/board/    shared code: pin config (Kconfig), LED helpers, chip info
+boards/<profile>/    board.defaults: chip target, flash size, board name, LED type, pins
+cmake/app.cmake      shared app setup (board selection, per-board sdkconfig, shared components)
+idf.sh               ./idf.sh <board> <app> <idf.py args>
+components/board/    shared code: pin config (Kconfig), LED helpers (GPIO or WS2812), chip info
 components/wifi/     shared code: Wi-Fi station with auto-reconnect, mDNS hostname
 components/oled/     shared code: SSD1306 OLED over I2C, 1-bit framebuffer, 5x7 font
+adc_oled/            analog input → OLED number + bar
 hello_world/         hello world app (CMakeLists.txt, sdkconfig.defaults, main/)
 oled_demo/           OLED boot intro + white/black flash
 pir_led/             PIR → LED app + web server (main/web.c, main/index.html)

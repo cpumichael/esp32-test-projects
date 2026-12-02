@@ -1,5 +1,4 @@
 cmake_minimum_required(VERSION 3.16)
-set(EXTRA_COMPONENT_DIRS ${CMAKE_CURRENT_LIST_DIR}/../components/board
-                         ${CMAKE_CURRENT_LIST_DIR}/../components/oled)
-include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+set(APP_COMPONENTS board oled)
+include(${CMAKE_CURRENT_LIST_DIR}/../cmake/app.cmake)
 project(adc_oled)

@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Build/flash an app for a board profile with a per-board build dir and sdkconfig.
+#
+#   ./idf.sh <board> <app> <idf.py args...>   e.g. ./idf.sh esp32c6 hello_world build flash monitor -p /dev/cu.usbmodem1101
+#   ./idf.sh all build [board...]             build every app for every (or the given) board, print a matrix
+#   ./idf.sh list                             list boards and apps
+#
+# Boards are directories under boards/; apps are directories whose CMakeLists.txt includes cmake/app.cmake.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT"
+
+boards() { (cd boards && ls -d */ | tr -d /); }
+apps() { grep -l 'cmake/app.cmake' */CMakeLists.txt 2>/dev/null | xargs -n1 dirname; }
+
+usage() {
+    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+    echo; echo "Boards: $(boards | tr '\n' ' ')"; echo "Apps:   $(apps | tr '\n' ' ')"
+    exit "${1:-1}"
+}
+
+command -v idf.py >/dev/null || { echo "idf.py not found: load the ESP-IDF environment first" >&2; exit 1; }
+
+[ $# -ge 1 ] || usage
+case "$1" in
+    -h|--help|help) usage 0 ;;
+    list) echo "Boards: $(boards | tr '\n' ' ')"; echo "Apps:   $(apps | tr '\n' ' ')"; exit 0 ;;
+    all)
+        [ "${2:-}" = build ] || { echo "usage: ./idf.sh all build [board...]" >&2; exit 1; }
+        shift 2
+        sel_boards="${*:-$(boards)}"
+        logdir="${TMPDIR:-/tmp}/idf-sh-logs"; mkdir -p "$logdir"
+        failed=0
+        printf '%-14s' app; for b in $sel_boards; do printf '%-10s' "$b"; done; echo
+        for a in $(apps); do
+            printf '%-14s' "$a"
+            for b in $sel_boards; do
+                log="$logdir/$a-$b.log"
+                if idf.py -C "$a" -B "$a/build-$b" -DBOARD="$b" build >"$log" 2>&1; then
+                    printf '%-10s' ok
+                else
+                    printf '%-10s' FAIL; failed=1
+                fi
+            done
+            echo
+        done
+        [ $failed = 0 ] || echo "Some builds failed; logs in $logdir/<app>-<board>.log"
+        exit $failed ;;
+esac
+
+[ $# -ge 3 ] || usage
+board="$1"; app="$2"; shift 2
+[ -f "boards/$board/board.defaults" ] || { echo "Unknown board '$board'. Boards: $(boards | tr '\n' ' ')" >&2; exit 1; }
+[ -f "$app/CMakeLists.txt" ] || { echo "Unknown app '$app'. Apps: $(apps | tr '\n' ' ')" >&2; exit 1; }
+exec idf.py -C "$app" -B "$app/build-$board" -DBOARD="$board" "$@"

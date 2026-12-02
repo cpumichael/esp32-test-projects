@@ -1,1 +1,1 @@
-CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# App-specific config overrides. Board settings (target, flash, pins) live in boards/<board>/board.defaults.
