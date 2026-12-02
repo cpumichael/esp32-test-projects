@@ -5,10 +5,17 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "board.h"
-#include "pir_oled.h"
 #include "pir_state.h"
+#if PIR_OLED
+#include "pir_oled.h"
+#endif
+#if PIR_HTTPD
 #include "web.h"
 #include "wifi.h"
+#endif
+#if PIR_ZIGBEE
+#include "pir_zigbee.h"
+#endif
 
 // How often the PIR output is sampled. The sensor holds its output for
 // seconds, so 50 ms is far faster than needed and keeps the LED responsive.
@@ -31,9 +38,11 @@ pir_state_t pir_state_get(void)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "PIR motion -> LED");
+    ESP_LOGI(TAG, "PIR motion sensor");
     board_log_chip_info();
+#if PIR_LED
     board_leds_init();
+#endif
 
     const gpio_config_t pir_cfg = {
         .pin_bit_mask = 1ULL << BOARD_PIR_GPIO,
@@ -44,20 +53,27 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(gpio_config(&pir_cfg));
 
-    ESP_LOGI(TAG, "PIR on GPIO%d, LEDs on GPIO%d / GPIO%d",
-             BOARD_PIR_GPIO, BOARD_LED_GPIO, BOARD_EXT_LED_GPIO);
+    ESP_LOGI(TAG, "PIR on GPIO%d", BOARD_PIR_GPIO);
     ESP_LOGI(TAG, "Sensor needs ~30-60 s to warm up after power-on; false triggers are normal until then");
 
-    // Both return immediately; the LEDs work whether or not Wi-Fi comes up.
+#if PIR_HTTPD
     wifi_start();
     web_start();
+#endif
+#if PIR_OLED
     pir_oled_start();
+#endif
+#if PIR_ZIGBEE
+    pir_zigbee_start();
+#endif
 
     int last = -1;
     while (true) {
         int level = gpio_get_level(BOARD_PIR_GPIO);
         if (level != last) {
+#if PIR_LED
             board_leds_set(level);
+#endif
             int64_t now_us = esp_timer_get_time();
 
             taskENTER_CRITICAL(&s_lock);
@@ -68,6 +84,9 @@ void app_main(void)
                 s_state.motion_count++;
             }
             taskEXIT_CRITICAL(&s_lock);
+#if PIR_ZIGBEE
+            pir_zigbee_set_motion(level);
+#endif
 
             if (level) {
                 ESP_LOGI(TAG, "Motion detected");

@@ -39,13 +39,16 @@ endif()
 set(IDF_TARGET "${BOARD_TARGET}")
 message(STATUS "Board profile: ${BOARD} (target ${BOARD_TARGET})")
 
-set(SDKCONFIG "${APP_DIR}/sdkconfig.${BOARD}")
+if(NOT SDKCONFIG)
+    set(SDKCONFIG "${APP_DIR}/sdkconfig.${BOARD}")
+endif()
 
 # Later files override earlier ones: board -> app -> secrets.
 set(SDKCONFIG_DEFAULTS "${BOARD_DEFAULTS}")
 if(EXISTS "${APP_DIR}/sdkconfig.defaults")
     list(APPEND SDKCONFIG_DEFAULTS "${APP_DIR}/sdkconfig.defaults")
 endif()
+list(APPEND SDKCONFIG_DEFAULTS ${APP_SDKCONFIG_DEFAULTS})
 if(APP_USES_SECRETS)
     if(EXISTS "${REPO_ROOT}/secrets.defaults")
         list(APPEND SDKCONFIG_DEFAULTS "${REPO_ROOT}/secrets.defaults")

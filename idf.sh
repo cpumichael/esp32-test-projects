@@ -19,8 +19,26 @@ boards() { (cd boards && ls -d */ | tr -d /); }
 board_target() { sed -n 's/^CONFIG_IDF_TARGET="\(.*\)"$/\1/p' "boards/$1/board.defaults"; }
 idf_for() {  # idf_for <board> <app> <idf.py args...>
     local b="$1" a="$2"; shift 2
-    idf.py -C "$a" -B "$a/build-$b" -DBOARD="$b" -DIDF_TARGET="$(board_target "$b")" \
-        -DSDKCONFIG="$ROOT/$a/sdkconfig.$b" "$@"
+    local suffix= outputs= feature
+    if [ "$a" = pir ]; then
+        local requested="${PIR_OUTPUTS-led,httpd,oled}"
+        local valid='^(none|(led|httpd|oled|zigbee)(,(led|httpd|oled|zigbee))*)$'
+        if [[ ! $requested =~ $valid ]]; then
+            echo "Invalid PIR_OUTPUTS '$requested'. Use a comma-separated list of led,httpd,oled,zigbee or none." >&2
+            return 2
+        fi
+        for feature in led httpd oled zigbee; do
+            if [[ ",$requested," == *",$feature,"* ]]; then
+                outputs="${outputs:+$outputs,}$feature"
+            fi
+        done
+        outputs="${outputs:-none}"
+        if [ "$outputs" != led,httpd,oled ]; then
+            suffix="-${outputs//,/-}"
+        fi
+    fi
+    PIR_OUTPUTS="$outputs" idf.py -C "$a" -B "$a/build-$b$suffix" -DBOARD="$b" -DIDF_TARGET="$(board_target "$b")" \
+        -DSDKCONFIG="$ROOT/$a/sdkconfig.$b$suffix" "$@"
 }
 apps() { grep -l 'cmake/app.cmake' */CMakeLists.txt 2>/dev/null | xargs -n1 dirname; }
 

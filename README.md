@@ -27,7 +27,7 @@ To change a board's pins or LED type (`CONFIG_BOARD_LED_TYPE_NONE` / `_GPIO` / `
 | [`hello_world/`](hello_world/) | Prints `Hello world!` and chip info, then blinks the LEDs once per second |
 | [`lcd_demo/`](lcd_demo/) | Shows a color test on the FNK0104B, then opens a drawing canvas on the first tap. BOOT clears the canvas. |
 | [`oled_demo/`](oled_demo/) | Boot animation on a 0.96" SSD1306 OLED, then flashes the screen white/black every second |
-| [`pir_led/`](pir_led/) | Lights the LEDs while an HC-SR501 PIR sensor detects motion, and shows the status on a web page over Wi-Fi |
+| [`pir/`](pir/) | HC-SR501 motion sensor with selectable LED, HTTP dashboard, OLED, and Zigbee outputs |
 
 ## Requirements
 - ESP-IDF v6.1.1 installed, with its environment loaded so `idf.py` is on your `PATH`
@@ -37,8 +37,8 @@ To change a board's pins or LED type (`CONFIG_BOARD_LED_TYPE_NONE` / `_GPIO` / `
 ## Build, flash, monitor
 Use `./idf.sh <board> <app> <idf.py commands>` from the repo root:
 ```sh
-./idf.sh esp32s pir_led build
-./idf.sh esp32s pir_led flash monitor -p /dev/cu.usbserial-0001
+./idf.sh esp32s pir build
+./idf.sh esp32s pir flash monitor -p /dev/cu.usbserial-0001
 ./idf.sh xiao_esp32c6 hello_world build flash monitor -p /dev/cu.usbmodem1101
 ./idf.sh all build          # every app for every board, prints a pass/fail table
 ./idf.sh list               # boards and apps
@@ -54,7 +54,7 @@ Each app and board pair has its own build folder (`<app>/build-<board>/`) and co
 ## Serial console
 The apps log to the USB serial port at 115200 baud. To watch it, open a terminal where the ESP-IDF environment is loaded and run, from the repo root:
 ```sh
-idf.py -C pir_led -p /dev/cu.usbserial-0001 monitor
+./idf.sh esp32s pir monitor -p /dev/cu.usbserial-0001
 ```
 Opening the monitor resets the board, so you see the startup messages first.
 
@@ -120,8 +120,21 @@ The display only gets data over I2C, so every full-screen update sends 1 KB. The
 For whole-screen white/black, `oled_all_on(true/false)` uses the controller's "entire display on" command (0xA5/0xA4). It's one byte, so it switches instantly with no paint. That's what the flash loop uses. If the picture ever looks garbled, go back to 400 kHz (menuconfig → OLED display → I2C clock).
 If the display isn't found, the log says `OLED not found at 0x3C ...` and the LEDs blink fast. The I2C address (0x3C, or 0x3D on some modules) and the size are in `idf.py -C oled_demo menuconfig` → **OLED display**.
 
-## pir_led
+## pir
 Based on Project 4 of the ESP32 Basic Starter Kit guide, with an LED instead of the buzzer.
+
+`PIR_OUTPUTS` selects which outputs are compiled in. The default is `led,httpd,oled`. Choose any combination of `led`, `httpd`, `oled`, and `zigbee`, or use `none` for serial logs only. HTTP includes Wi-Fi and the dashboard. Zigbee requires the XIAO ESP32-C6.
+
+```sh
+PIR_OUTPUTS=led ./idf.sh xiao_esp32c6 pir build
+PIR_OUTPUTS=led,zigbee ./idf.sh xiao_esp32c6 pir flash monitor -p /dev/cu.usbmodem1101
+```
+
+Pass the same selection to `build`, `flash`, and `monitor`. Each non-default combination has its own build directory and generated config, such as `pir/build-xiao_esp32c6-led-zigbee` and `pir/sdkconfig.xiao_esp32c6-led-zigbee`.
+
+### Zigbee pairing
+
+Enable joining on your coordinator and boot the XIAO with `zigbee` selected. It joins as a Zigbee end device named `PIR` and exposes the standard Occupancy Sensing cluster on endpoint 1. The coordinator can bind that cluster and configure reporting. Pairing is saved in the dedicated `zb_storage` partition. All `pir` combinations share its flash address, so normal `pir` flashes preserve it. `erase-flash` clears pairing.
 
 ### Wiring
 | From | To |
@@ -146,7 +159,7 @@ The OUT pin is a simple on/off signal: HIGH (3.3 V, safe for the ESP32) while it
    CONFIG_WIFI_PASSWORD="my password"
    ```
    `secrets.defaults` is git-ignored. The credentials are compiled into the firmware, so don't share `build/` or the `.bin` files.
-2. Build and flash `pir_led`. If the build can't find the file, it warns, and the app runs without Wi-Fi (the LEDs still work).
+2. Build and flash `pir` with `httpd` enabled. If the build can't find the file, it warns, and the app runs without Wi-Fi.
 3. The serial log shows `wifi: Connected: IP 10.x.x.x, http://pir.local/`. Open **http://pir.local/** in a browser on the same network.
 
 The ESP32 only uses **2.4 GHz**. A dual-band router that uses the same network name on both bands is fine; the board joins the 2.4 GHz side.
@@ -158,13 +171,13 @@ curl http://pir.local/api/state
 ```
 `last_motion_s_ago` is `null` until the first motion after boot. There's no login: anyone on your network can view the page. It's read-only, so nothing can be controlled from it.
 
-The hostname (`pir`) is `CONFIG_WIFI_HOSTNAME` in `pir_led/sdkconfig.defaults`.
+The hostname (`pir`) is `CONFIG_WIFI_HOSTNAME` in `pir/httpd.defaults`.
 
 Expected output:
 ```
 I (237) pir: PIR motion -> LED
 I (237) board: Chip: esp32, 2 core(s), revision v3.1, 4 MB flash
-I (247) pir: PIR on GPIO27, LEDs on GPIO2 / GPIO26
+I (247) pir: PIR on GPIO27
 I (247) pir: Sensor needs ~30-60 s to warm up after power-on; false triggers are normal until then
 I (776) wifi: Connecting to "MyNetwork"...
 I (786) web: HTTP server on port 80
@@ -182,7 +195,7 @@ I (...) pir: Motion ended (lasted 3.1 s)
 | `Resource busy` / port busy when flashing | Quit the serial monitor (or `screen`) first; see [Serial console](#serial-console) |
 | An LED doesn't light | Check its type and pin in `boards/<board>/board.defaults` (an `is not a valid output` error in the log names the bad pin); for the external LED, check polarity and the resistor |
 | PIR LED never turns off | Wait for the warm-up to finish, then turn the time knob down |
-| `No SSID configured` in the log | `secrets.defaults` is missing or the values aren't in double quotes. Fix it, then `rm pir_led/sdkconfig.<board>` and rebuild |
+| `No SSID configured` in the log | `secrets.defaults` is missing or the values aren't in double quotes. Fix it, delete the generated `pir/sdkconfig.<board>` (including any output suffix), and rebuild. |
 | Wi-Fi keeps retrying (`Disconnected (reason N)`) | Wrong password, or the network is 5 GHz only. Some routers' "band steering"/"smart connect" settings need turning off for 2.4 GHz devices |
 | `pir.local` doesn't open | The first `.local` lookup can take a few seconds; retry. Otherwise use the IP address from the serial log |
 | `OLED not found at 0x3C` / LEDs blinking fast in `oled_demo` | Check that SDA→GPIO21 and SCL→GPIO22 aren't swapped and VIN is on 3.3V. Some modules use address 0x3D (menuconfig → OLED display) |
@@ -199,7 +212,7 @@ components/oled/     shared code: SSD1306 OLED over I2C, 1-bit framebuffer, 5x7 
 adc_oled/            analog input → OLED number + bar
 hello_world/         hello world app (CMakeLists.txt, sdkconfig.defaults, main/)
 oled_demo/           OLED boot intro + white/black flash
-pir_led/             PIR → LED app + web server (main/web.c, main/index.html)
+pir/                 PIR sensor with selectable LED, HTTP, OLED, and Zigbee outputs
 secrets.defaults     your Wi-Fi credentials (git-ignored; copy from secrets.defaults.example)
 AGENTS.md            notes for AI coding agents (CLAUDE.md imports it)
 ```
