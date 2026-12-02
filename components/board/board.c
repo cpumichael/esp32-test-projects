@@ -101,10 +101,12 @@ void board_leds_set(bool on)
 
 void board_radio_init(void)
 {
-    if (pin_ok(BOARD_RF_ENABLE_GPIO, "RF switch enable") &&
+    static bool initialized;
+    if (!initialized && pin_ok(BOARD_RF_ENABLE_GPIO, "RF switch enable") &&
         pin_ok(BOARD_RF_SELECT_GPIO, "RF antenna select")) {
         gpio_output_init(BOARD_RF_ENABLE_GPIO, false);
         gpio_output_init(BOARD_RF_SELECT_GPIO, false);
+        initialized = true;
     }
 }
 
