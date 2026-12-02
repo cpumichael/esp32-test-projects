@@ -7,14 +7,14 @@ Small [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) apps for several E
 |---|---|---|---|
 | Ai-Thinker ESP-32S | `esp32s` | ESP32 (Xtensa, 2 cores) | Tested; pins confirmed |
 | ESP32-C6 | `esp32c6` | ESP32-C6 (RISC-V, 1 core) | Pins are DevKitC-1 proposals, to confirm |
-| ESP32-S3 | `esp32s3` | ESP32-S3 (Xtensa, 2 cores) | Pins are DevKitC-1 proposals, to confirm |
+| Freenove FNK0104B | `fnk0104b` | ESP32-S3 (Xtensa, 2 cores) + ILI9341 touch display | Pins to confirm from the Freenove docs; LEDs disabled until then |
 
 Pins per board (from `boards/<profile>/board.defaults`):
 
-| Function | esp32s | esp32c6 | esp32s3 |
+| Function | esp32s | esp32c6 | fnk0104b |
 |---|---|---|---|
-| Onboard LED | 2 (plain blue) | 8 (WS2812 RGB) | 48 (WS2812 RGB; 38 on DevKitC-1 v1.1) |
-| External LED | 26 | 19 | 5 |
+| Onboard LED | 2 (plain blue) | 8 (WS2812 RGB) | none (until confirmed) |
+| External LED | 26 | 19 | none (until confirmed) |
 | PIR sensor OUT | 27 | 18 | 4 |
 | Analog input | 36 (marked VP) | 2 | 1 |
 | I2C SDA / SCL (OLED) | 21 / 22 | 6 / 7 | 8 / 9 |
@@ -48,7 +48,7 @@ Each app and board pair has its own build folder (`<app>/build-<board>/`) and co
 
 **Finding the port:** run `ls /dev/cu.*` with the board plugged in.
 - ESP32-S (USB-UART chip): `/dev/cu.usbserial-0001` on the development Mac (CH340 boards show `/dev/cu.wchusbserial-XXXX`).
-- ESP32-C6 / ESP32-S3: the native USB port shows as `/dev/cu.usbmodemXXXX`. DevKitC boards also have a second USB connector with a USB-UART chip (`/dev/cu.usbserial-*`). Either one works for flashing, and the log appears on both.
+- ESP32-C6 / FNK0104B (ESP32-S3): the native USB port shows as `/dev/cu.usbmodemXXXX`. Boards with a second USB connector have a USB-UART chip on it (`/dev/cu.usbserial-*`). Either one works for flashing, and the log appears on both.
 
 ## Serial console
 The apps log to the USB serial port at 115200 baud. To watch it, open a terminal where the ESP-IDF environment is loaded and run, from the repo root:

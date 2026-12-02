@@ -3,7 +3,7 @@
 ESP-IDF apps for several boards. Each app is a standalone ESP-IDF project, they share code through `components/`, and every app builds for every board profile in `boards/`:
 - `esp32s`: Ai-Thinker ESP-32S (classic ESP32, Xtensa dual-core, rev v3.1, 4 MB). Tested; pins confirmed.
 - `esp32c6`: ESP32-C6 (RISC-V single-core). Pins are DevKitC-1 proposals, not yet confirmed on hardware.
-- `esp32s3`: ESP32-S3 (Xtensa dual-core). Pins are DevKitC-1 proposals, not yet confirmed on hardware.
+- `fnk0104b`: Freenove FNK0104B, ESP32-S3 (Xtensa dual-core) with a built-in ILI9341 SPI touch display. Pins not yet confirmed: the onboard LED is set to none and the external LED to -1 so no display pin gets driven; the other pins are placeholders.
 
 ## Environment
 - ESP-IDF v6.1.1, `idf.py` on `$PATH` once the IDF environment is loaded in the shell (`$IDF_PATH` = `~/.espressif/v6.1.1/esp-idf`).
