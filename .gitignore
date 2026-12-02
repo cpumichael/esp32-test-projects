@@ -3,7 +3,8 @@
 **/build-*/
 **/sdkconfig
 **/sdkconfig.old
-**/sdkconfig.esp32*
+**/sdkconfig.*
+!**/sdkconfig.defaults
 
 # Editor / OS files
 *.swp
