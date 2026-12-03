@@ -25,9 +25,24 @@ static const char *TAG = "lcd";
 #define BUF_PIXELS  (LCD_W * BUF_LINES)
 #define DRAW_TIMEOUT_MS 100
 
+#define ILI9341_CASET  0x2A
+#define ILI9341_RASET  0x2B
+#define ILI9341_RAMWR  0x2C
+
+// Drawing streams pixels into a window: CASET/RASET/RAMWR once, then any number of
+// colour transfers with no command (lcd_cmd = -1). esp_lcd queues those without waiting,
+// so the chunks go out back to back. Two DMA buffers let the CPU render the next band
+// while the previous one is being sent. Transfers complete in order, so a buffer is free
+// once the completion count reaches the sequence number of its last transfer.
 static esp_lcd_panel_handle_t s_panel;
-static uint16_t *s_buf;                 // DMA buffer, RGB565 byte-swapped for SPI
-static SemaphoreHandle_t s_done;        // given when the DMA transfer of s_buf finishes
+static esp_lcd_panel_io_handle_t s_io;
+static uint16_t *s_bufs[2];             // DMA buffers, RGB565 byte-swapped for SPI
+static uint32_t s_buf_seq[2];           // s_queued after the last transfer from each buffer
+static int s_cur;                       // buffer used last
+static uint32_t s_queued;               // colour transfers queued
+static uint32_t s_completed;            // completions consumed from s_done
+static bool s_first;                    // next transfer starts the window (sends RAMWR)
+static SemaphoreHandle_t s_done;        // counting: given once per completed colour transfer
 static esp_err_t s_draw_error;
 
 static bool on_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *e, void *ctx)
@@ -37,25 +52,79 @@ static bool on_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_d
     return woken == pdTRUE;
 }
 
-// Send s_buf (w*h pixels) to the panel and wait until the DMA is done with it.
-static bool push(int x, int y, int w, int h)
+static bool fail(esp_err_t err)
 {
-    s_draw_error = esp_lcd_panel_draw_bitmap(s_panel, x, y, x + w, y + h, s_buf);
-    // The ILI9341 driver can also report success when color submission failed.
-    if (s_draw_error == ESP_OK && xSemaphoreTake(s_done, pdMS_TO_TICKS(DRAW_TIMEOUT_MS)) != pdTRUE) {
-        s_draw_error = ESP_ERR_TIMEOUT;
+    // Stop drawing for good so a late DMA completion cannot race reuse of a buffer.
+    s_draw_error = err;
+    ESP_LOGE(TAG, "LCD transfer failed: %s", esp_err_to_name(err));
+    return false;
+}
+
+// Wait until every transfer up to sequence number `seq` has completed.
+static bool wait_seq(uint32_t seq)
+{
+    while ((int32_t)(s_completed - seq) < 0) {
+        if (xSemaphoreTake(s_done, pdMS_TO_TICKS(DRAW_TIMEOUT_MS)) != pdTRUE) {
+            return fail(ESP_ERR_TIMEOUT);
+        }
+        s_completed++;
     }
-    if (s_draw_error != ESP_OK) {
-        // Stop drawing so a late DMA completion cannot race reuse of s_buf.
-        ESP_LOGE(TAG, "LCD transfer failed: %s", esp_err_to_name(s_draw_error));
-        return false;
+    return true;
+}
+
+// Switch to the other buffer and wait until the DMA is done with it.
+static uint16_t *next_buf(void)
+{
+    s_cur ^= 1;
+    return wait_seq(s_buf_seq[s_cur]) ? s_bufs[s_cur] : NULL;
+}
+
+// Set the drawing window; the following send() calls fill it left to right, top to bottom.
+static bool begin(int x, int y, int w, int h)
+{
+    const int x1 = x + w - 1, y1 = y + h - 1;
+    esp_err_t err = esp_lcd_panel_io_tx_param(s_io, ILI9341_CASET,
+        (uint8_t[]){ x >> 8, x & 0xFF, x1 >> 8, x1 & 0xFF }, 4);
+    if (err == ESP_OK) {
+        err = esp_lcd_panel_io_tx_param(s_io, ILI9341_RASET,
+            (uint8_t[]){ y >> 8, y & 0xFF, y1 >> 8, y1 & 0xFF }, 4);
     }
+    if (err != ESP_OK) return fail(err);
+    s_first = true;
+    return true;
+}
+
+// Queue `pixels` pixels from the current buffer; returns without waiting for the DMA.
+static bool send(int pixels)
+{
+    esp_err_t err = esp_lcd_panel_io_tx_color(s_io, s_first ? ILI9341_RAMWR : -1,
+                                              s_bufs[s_cur], pixels * sizeof(uint16_t));
+    if (err != ESP_OK) return fail(err);
+    s_first = false;
+    s_buf_seq[s_cur] = ++s_queued;
     return true;
 }
 
 static inline uint16_t swap16(uint16_t c)
 {
     return (uint16_t)((c >> 8) | (c << 8));  // SPI sends the high byte first
+}
+
+static void fill16(uint16_t *dst, uint16_t c, int n)
+{
+    // Two pixels per 32-bit store; the buffers are 4-byte aligned and have room for n + 1.
+    uint32_t *p = (uint32_t *)dst;
+    const uint32_t cc = c | ((uint32_t)c << 16);
+    for (int i = 0; i < (n + 1) / 2; i++) {
+        p[i] = cc;
+    }
+}
+
+void lcd_flush(void)
+{
+    if (s_draw_error == ESP_OK) {
+        wait_seq(s_queued);
+    }
 }
 
 esp_err_t lcd_init(void)
@@ -74,13 +143,14 @@ esp_err_t lcd_init(void)
         return err;
     }
 
-    s_done = xSemaphoreCreateBinary();
-    s_buf = heap_caps_malloc(BUF_PIXELS * sizeof(uint16_t), MALLOC_CAP_DMA);
-    if (!s_done || !s_buf) {
+    s_done = xSemaphoreCreateCounting(1024, 0);
+    for (int i = 0; i < 2; i++) {
+        s_bufs[i] = heap_caps_malloc(BUF_PIXELS * sizeof(uint16_t), MALLOC_CAP_DMA);
+    }
+    if (!s_done || !s_bufs[0] || !s_bufs[1]) {
         return ESP_ERR_NO_MEM;
     }
 
-    esp_lcd_panel_io_handle_t io;
     const esp_lcd_panel_io_spi_config_t io_cfg = {
         .dc_gpio_num = BOARD_LCD_DC_GPIO,
         .cs_gpio_num = BOARD_LCD_CS_GPIO,
@@ -91,7 +161,7 @@ esp_err_t lcd_init(void)
         .trans_queue_depth = 4,
         .on_color_trans_done = on_trans_done,
     };
-    err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &io_cfg, &io);
+    err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &io_cfg, &s_io);
     if (err != ESP_OK) {
         return err;
     }
@@ -105,7 +175,7 @@ esp_err_t lcd_init(void)
 #endif
         .bits_per_pixel = 16,
     };
-    err = esp_lcd_new_panel_ili9341(io, &panel_cfg, &s_panel);
+    err = esp_lcd_new_panel_ili9341(s_io, &panel_cfg, &s_panel);
     if (err == ESP_OK) err = esp_lcd_panel_reset(s_panel);
     if (err == ESP_OK) err = esp_lcd_panel_init(s_panel);
 #if CONFIG_BOARD_LCD_INVERT
@@ -120,6 +190,7 @@ esp_err_t lcd_init(void)
     }
 
     lcd_fill(LCD_BLACK);  // clear RAM garbage before the panel and backlight come on
+    lcd_flush();
     if (s_draw_error != ESP_OK) return s_draw_error;
     err = esp_lcd_panel_disp_on_off(s_panel, true);
     if (err != ESP_OK) return err;
@@ -160,13 +231,13 @@ void lcd_rect(int x, int y, int w, int h, uint16_t color)
     }
     int lines = BUF_PIXELS / w;
     if (lines > h) lines = h;
-    uint16_t c = swap16(color);
-    for (int i = 0; i < w * lines; i++) {
-        s_buf[i] = c;
-    }
-    for (int row = y; row < y + h; row += lines) {
-        int n = (y + h - row < lines) ? y + h - row : lines;
-        if (!push(x, row, w, n)) return;
+    uint16_t *buf = next_buf();
+    if (!buf) return;
+    fill16(buf, swap16(color), w * lines);
+    // The buffer holds one solid colour, so every chunk reuses it without waiting.
+    if (!begin(x, y, w, h)) return;
+    for (int left = h; left > 0; left -= lines) {
+        if (!send(w * (left < lines ? left : lines))) return;
     }
 }
 
@@ -209,27 +280,39 @@ int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg)
     const unsigned offset = (unsigned)((int64_t)left - x);
     uint16_t f = swap16(fg), b = swap16(bg);
 
-    // Small labels fit in one window. Render larger labels in horizontal bands.
+    if (!begin(left, top, width, bottom - top)) return next_x;
+    // Render in horizontal bands, alternating buffers so rendering overlaps the DMA.
     for (int row = top; row < bottom; row += max_rows) {
         int rows = bottom - row < max_rows ? bottom - row : max_rows;
-        const char *character = s + offset / cw;
-        int cell_x = (int)(offset % cw);
-        for (int dx = 0; dx < width; character++) {
-            int cols = cw - cell_x;
-            if (cols > width - dx) cols = width - dx;
-            const uint8_t *glyph = font5x7_glyph(*character);
-            for (int py = 0; py < rows; py++) {
-                int mask = 1 << ((row + py - y) / scale);
-                uint16_t *dst = &s_buf[py * width + dx];
-                for (int px = 0; px < cols; px++) {
-                    int col = (cell_x + px) / scale;
-                    dst[px] = col < FONT5X7_W && (glyph[col] & mask) ? f : b;
-                }
+        uint16_t *buf = next_buf();
+        if (!buf) break;
+        int prev_gy = -1;
+        for (int py = 0; py < rows; py++) {
+            uint16_t *dst = &buf[py * width];
+            int gy = (row + py - y) / scale;
+            if (gy == prev_gy) {
+                // Vertical scaling: same glyph row as the line above.
+                memcpy(dst, dst - width, width * sizeof(uint16_t));
+                continue;
             }
-            dx += cols;
-            cell_x = 0;
+            prev_gy = gy;
+            const int mask = 1 << gy;
+            const char *character = s + offset / cw;
+            int cell_x = (int)(offset % cw);
+            for (int dx = 0; dx < width; character++) {
+                const uint8_t *glyph = font5x7_glyph(*character);
+                int sub = cell_x % scale;
+                for (int col = cell_x / scale; col < FONT5X7_ADVANCE && dx < width; col++) {
+                    uint16_t v = col < FONT5X7_W && (glyph[col] & mask) ? f : b;
+                    int run = scale - sub;
+                    if (run > width - dx) run = width - dx;
+                    while (run--) dst[dx++] = v;
+                    sub = 0;
+                }
+                cell_x = 0;
+            }
         }
-        if (!push(left, row, width, rows)) break;
+        if (!send(rows * width)) break;
     }
     return next_x;
 }
@@ -257,5 +340,6 @@ void lcd_rect(int x, int y, int w, int h, uint16_t color) {}
 void lcd_frame(int x, int y, int w, int h, int t, uint16_t color) {}
 int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg) { return x; }
 int lcd_text_width(const char *s, int scale) { return 0; }
+void lcd_flush(void) {}
 
 #endif

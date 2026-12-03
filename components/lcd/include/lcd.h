@@ -36,3 +36,6 @@ void lcd_frame(int x, int y, int w, int h, int thick, uint16_t color);     // ou
 // Returns the x after the text.
 int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg);
 int lcd_text_width(const char *s, int scale);
+
+// Drawing calls return once their pixels are queued for DMA. Wait until everything has been sent.
+void lcd_flush(void);

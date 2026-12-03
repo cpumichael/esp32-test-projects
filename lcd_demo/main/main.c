@@ -26,6 +26,36 @@ static void center_text(int y, const char *s, int scale, uint16_t fg, uint16_t b
     lcd_text((lcd_width() - lcd_text_width(s, scale)) / 2, y, s, scale, fg, bg);
 }
 
+// Time the drawing primitives (shows on screen as a few flashes before the intro).
+static void benchmark(void)
+{
+    static const uint16_t colors[] = { LCD_RED, LCD_GREEN, LCD_BLUE, LCD_BLACK };
+    const int n = sizeof(colors) / sizeof(colors[0]);
+    int64_t t = esp_timer_get_time();
+    for (int i = 0; i < n; i++) lcd_fill(colors[i]);
+    lcd_flush();
+    int64_t fill_us = (esp_timer_get_time() - t) / n;
+
+    t = esp_timer_get_time();
+    for (int i = 0; i < 100; i++) lcd_rect(150, 110, 12, 12, colors[i % n]);
+    lcd_flush();
+    int64_t dot_us = (esp_timer_get_time() - t) / 100;
+
+    t = esp_timer_get_time();
+    for (int i = 0; i < 10; i++) lcd_text(4, 20, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 2, LCD_WHITE, LCD_BLACK);
+    lcd_flush();
+    int64_t text2_us = (esp_timer_get_time() - t) / 10;
+
+    t = esp_timer_get_time();
+    for (int i = 0; i < 10; i++) lcd_text(40, 60, "FNK0104B", 5, LCD_YELLOW, LCD_BLACK);
+    lcd_flush();
+    int64_t text5_us = (esp_timer_get_time() - t) / 10;
+
+    ESP_LOGI(TAG, "Benchmark: fill %" PRId64 " us (%.1f fps), 12x12 rect %" PRId64 " us, "
+             "26 chars x2 %" PRId64 " us, 8 chars x5 %" PRId64 " us",
+             fill_us, 1e6 / fill_us, dot_us, text2_us, text5_us);
+}
+
 // Intro: labelled colour bars (checks colour order and inversion), then a title card.
 static void intro(void)
 {
@@ -92,6 +122,7 @@ void app_main(void)
     }
 
     bool have_touch = touch_init() == ESP_OK;
+    benchmark();
     intro();
 
     gpio_reset_pin(BOOT_BUTTON_GPIO);
