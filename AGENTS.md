@@ -54,6 +54,7 @@ ESP-IDF apps for several boards. Each app is a standalone ESP-IDF project, they 
 3. Add it to the Boards tables in `README.md` and the list at the top of this file.
 
 ## Conventions
+- For ESP32-S3 PIE SIMD work, see [esp32s3-pie-simd](tools/agents/skills/esp32s3-pie-simd/SKILL.md).
 - Shared, board-level code goes in `components/board`; app-specific code goes in `<app>/main`.
 - Persistent config changes go in `<app>/sdkconfig.defaults` or Kconfig defaults, never only in the generated `sdkconfig`.
 - Log with `ESP_LOGI/W/E` (`esp_log.h`), not `printf`.
