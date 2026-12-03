@@ -4,7 +4,7 @@ The LCD driver was made faster: a full-screen fill went from 33.5 ms at 40 MHz t
 
 ## Results
 
-Numbers come from the benchmark that `lcd_demo` logs at boot (`lcd_demo: Benchmark: ...`). Each figure is the average over the loop (4 fills, 100 rects, 10 of each text) and includes `lcd_flush()`, so the DMA transfers have finished. Measured on the Freenove FNK0104B (ESP32-S3 rev v0.2), RGB565, 320x240 landscape.
+Numbers come from the benchmark that `lcd_demo` logs at boot. Each figure is the average over the loop (4 fills, 100 rects, 10 of each text) and includes `lcd_flush()`, so the DMA transfers have finished. Measured on the Freenove FNK0104B (ESP32-S3 rev v0.2), RGB565, 320x240 landscape.
 
 | | Before (40 MHz) | New driver, 40 MHz | New driver, **80 MHz** |
 |---|---|---|---|
@@ -45,8 +45,46 @@ Filling a 6,400-pixel buffer takes the CPU a few microseconds, while sending it 
 
 A failed or timed-out transfer (100 ms per completion) sets `s_draw_error`. After that, every drawing call returns immediately, so a late DMA completion can't race with a buffer being reused.
 
-## Options for later
+## Follow-up benchmark at 80 MHz
 
-- **PSRAM framebuffer.** Turn on the 8 MB octal PSRAM, keep a full 150 KB RGB565 framebuffer, and send only the rectangles that changed. That gives flicker-free updates and room for animation.
-- **PIE SIMD.** Once there's a framebuffer, the CPU does per-pixel work over 76,800 pixels per frame: fills, copies, colour blends, gradients, scaling. That's where 128-bit `EE.*` vector instructions pay off.
-- **Small rects.** A 12×12 rect (about 0.2 ms) is mostly the cost of the window commands, not pixel data. A framebuffer with batched dirty rectangles would remove most of that.
+Both builds ran on the same FNK0104B with the same benchmark workload and a final `lcd_flush()` for each measurement. The baseline used `41095a4` with the new benchmark cases and its original drawing code. Stroke cases used 24 segments, each spanning 60 pixels along the longest axis.
+
+| Operation | Baseline | With range caching and merged stamps |
+|---|---:|---:|
+| Full-screen fill | 16.263 ms | 16.152 ms |
+| 12×12 rect, same position | 209 µs | 113 µs |
+| 26 chars, scale 2 | 1.493 ms | 1.402 ms |
+| 8 chars, scale 5 | 2.140 ms | 2.046 ms |
+| Horizontal stroke | 2.095 ms, 10 windows | 0.345 ms, 1 window |
+| Vertical stroke | 2.093 ms, 10 windows | 0.344 ms, 1 window |
+| Diagonal stroke | 2.093 ms, 10 windows | 2.140 ms, 10 windows |
+
+The driver caches column and row ranges independently and sends RAMWR for each draw. The demo merges overlapping stamps when their union is a rectangle. Before opening another window or submitting into a full queue, the driver waits for the relevant DMA completion with its timeout. `lcd_flush()` returns the latched error so a failed benchmark can stop without logging a timing.
+
+## Optional PSRAM framebuffer
+
+On the FNK0104B, opt in with:
+
+```sh
+LCD_FRAMEBUFFER=1 ./idf.sh fnk0104b lcd_demo build
+LCD_FRAMEBUFFER=1 ./idf.sh fnk0104b lcd_demo flash -p /dev/cu.usbmodem101
+```
+
+The wrapper gives the framebuffer demo its own build directory and sdkconfig. It enables 80 MHz octal PSRAM, runs the benchmark in both modes at the same 80 MHz LCD SPI clock, then uses the framebuffer for the touch demo. The regular build uses direct drawing.
+
+The framebuffer holds 150 KiB of RGB565 pixels in panel byte order. Nearby writes share a dirty rectangle. When merging would send too much of the space between writes, the driver queues the current rectangle and starts another. Both paths send pixels through the same two internal DMA buffers. The framebuffer opens a separate panel window for each DMA band so any loss of cursor alignment stays within the affected band. `lcd_flush()` queues any pending region and waits for all SPI transfers.
+
+Measured on the FNK0104B, including DMA completion after each sample:
+
+| Workload | Direct | PSRAM framebuffer | Windows per sample, direct → PSRAM |
+|---|---:|---:|---:|
+| Full fill | 16.369 ms | 21.831 ms | 1 → 12 |
+| 12×12 rect | 0.126 ms | 0.134 ms | 1 → 1 |
+| 26 chars, scale 2 | 1.420 ms | 1.464 ms | 1 → 1 |
+| 8 chars, scale 5 | 2.067 ms | 2.331 ms | 1 → 2 |
+| Horizontal stroke | 0.395 ms | 0.420 ms | 1 → 1 |
+| Vertical stroke | 0.395 ms | 0.445 ms | 1 → 1 |
+| Diagonal stroke | 2.370 ms | 1.182 ms | 10 → 2 |
+| Moving 24×24 sprite | 0.487 ms | 0.366 ms | 2 → 1 |
+
+The sprite moves 6 pixels per sample. Its erase and redraw are composited before the panel transfer. The panel still scans independently of SPI updates, so tearing is possible.

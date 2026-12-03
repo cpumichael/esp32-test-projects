@@ -23,13 +23,16 @@ static const char *TAG = "lcd";
 #define LCD_H       240
 #define BUF_LINES   20
 #define BUF_PIXELS  (LCD_W * BUF_LINES)
+#define QUEUE_DEPTH 4
 #define DRAW_TIMEOUT_MS 100
+// At 80 MHz, 512 pixels cost about the same as opening another small SPI window.
+#define MERGE_OVERDRAW_PIXELS 512
 
 #define ILI9341_CASET  0x2A
 #define ILI9341_RASET  0x2B
 #define ILI9341_RAMWR  0x2C
 
-// Drawing streams pixels into a window: CASET/RASET/RAMWR once, then any number of
+// Drawing streams pixels into a window: changed CASET/RASET ranges and one RAMWR, then
 // colour transfers with no command (lcd_cmd = -1). esp_lcd queues those without waiting,
 // so the chunks go out back to back. Two DMA buffers let the CPU render the next band
 // while the previous one is being sent. Transfers complete in order, so a buffer is free
@@ -44,6 +47,22 @@ static uint32_t s_completed;            // completions consumed from s_done
 static bool s_first;                    // next transfer starts the window (sends RAMWR)
 static SemaphoreHandle_t s_done;        // counting: given once per completed colour transfer
 static esp_err_t s_draw_error;
+static uint32_t s_window_count;
+static uint16_t *s_frame;
+
+typedef struct {
+    int left, top, right, bottom;  // exclusive right and bottom
+} lcd_region_t;
+
+static lcd_region_t s_dirty;
+
+typedef struct {
+    int start;
+    int end;
+} lcd_range_t;
+
+static lcd_range_t s_columns = { .start = -1 };
+static lcd_range_t s_rows = { .start = -1 };
 
 static bool on_trans_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *e, void *ctx)
 {
@@ -79,24 +98,35 @@ static uint16_t *next_buf(void)
     return wait_seq(s_buf_seq[s_cur]) ? s_bufs[s_cur] : NULL;
 }
 
-// Set the drawing window; the following send() calls fill it left to right, top to bottom.
-static bool begin(int x, int y, int w, int h)
+static bool set_range(lcd_range_t *range, int command, int start, int end)
 {
-    const int x1 = x + w - 1, y1 = y + h - 1;
-    esp_err_t err = esp_lcd_panel_io_tx_param(s_io, ILI9341_CASET,
-        (uint8_t[]){ x >> 8, x & 0xFF, x1 >> 8, x1 & 0xFF }, 4);
-    if (err == ESP_OK) {
-        err = esp_lcd_panel_io_tx_param(s_io, ILI9341_RASET,
-            (uint8_t[]){ y >> 8, y & 0xFF, y1 >> 8, y1 & 0xFF }, 4);
-    }
+    if (range->start == start && range->end == end) return true;
+
+    const uint8_t params[] = { start >> 8, start & 0xff, end >> 8, end & 0xff };
+    esp_err_t err = esp_lcd_panel_io_tx_param(s_io, command, params, sizeof(params));
     if (err != ESP_OK) return fail(err);
-    s_first = true;
+    *range = (lcd_range_t){ start, end };
     return true;
 }
 
-// Queue `pixels` pixels from the current buffer; returns without waiting for the DMA.
+// Set the drawing window; the following send() calls fill it left to right, top to bottom.
+static bool begin(int x, int y, int w, int h)
+{
+    // Even with both ranges cached, the next RAMWR drains the ESP-IDF queue.
+    if (!wait_seq(s_queued) ||
+        !set_range(&s_columns, ILI9341_CASET, x, x + w - 1) ||
+        !set_range(&s_rows, ILI9341_RASET, y, y + h - 1)) return false;
+
+    s_first = true;
+    s_window_count++;
+    return true;
+}
+
+// Queue pixels from the current buffer, waiting only if all queue slots are in flight.
 static bool send(int pixels)
 {
+    if (s_queued - s_completed >= QUEUE_DEPTH && !wait_seq(s_completed + 1)) return false;
+
     esp_err_t err = esp_lcd_panel_io_tx_color(s_io, s_first ? ILI9341_RAMWR : -1,
                                               s_bufs[s_cur], pixels * sizeof(uint16_t));
     if (err != ESP_OK) return fail(err);
@@ -120,12 +150,80 @@ static void fill16(uint16_t *dst, uint16_t c, int n)
     }
 }
 
-void lcd_flush(void)
+static bool present_dirty(void)
 {
-    if (s_draw_error == ESP_OK) {
-        wait_seq(s_queued);
+    const lcd_region_t region = s_dirty;
+    int width = region.right - region.left;
+    if (width == 0) return true;
+
+    int max_rows = BUF_PIXELS / width;
+    for (int row = region.top; row < region.bottom; row += max_rows) {
+        uint16_t *buf = next_buf();
+        if (!buf) return false;
+        int rows = region.bottom - row;
+        if (rows > max_rows) rows = max_rows;
+        if (width == LCD_W) {
+            memcpy(buf, &s_frame[row * LCD_W], rows * width * sizeof(*buf));
+        } else {
+            for (int i = 0; i < rows; i++) {
+                memcpy(&buf[i * width], &s_frame[(row + i) * LCD_W + region.left], width * sizeof(*buf));
+            }
+        }
+        // Re-address each band. An interrupted SPI write can leave the panel's
+        // GRAM cursor out of step with the framebuffer on the next transaction.
+        if (!begin(region.left, row, width, rows) || !send(rows * width)) return false;
     }
+    s_dirty = (lcd_region_t){0};
+    return true;
 }
+
+static int region_pixels(lcd_region_t region)
+{
+    return (region.right - region.left) * (region.bottom - region.top);
+}
+
+// Merge nearby writes. Stage a distant region before the next draw to avoid sending the gap.
+static bool mark_dirty(lcd_region_t region)
+{
+    if (s_dirty.right == s_dirty.left) {
+        s_dirty = region;
+        return true;
+    }
+    lcd_region_t merged = {
+        .left = region.left < s_dirty.left ? region.left : s_dirty.left,
+        .top = region.top < s_dirty.top ? region.top : s_dirty.top,
+        .right = region.right > s_dirty.right ? region.right : s_dirty.right,
+        .bottom = region.bottom > s_dirty.bottom ? region.bottom : s_dirty.bottom,
+    };
+    if (region_pixels(merged) <= region_pixels(s_dirty) + region_pixels(region) + MERGE_OVERDRAW_PIXELS) {
+        s_dirty = merged;
+    } else {
+        if (!present_dirty()) return false;
+        s_dirty = region;
+    }
+    return true;
+}
+
+esp_err_t lcd_flush(void)
+{
+    if (s_draw_error == ESP_OK && present_dirty()) wait_seq(s_queued);
+    return s_draw_error;
+}
+
+esp_err_t lcd_enable_framebuffer(void)
+{
+    if (!s_panel) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = lcd_flush();
+    if (err != ESP_OK || s_frame) return err;
+
+    // Keep pixels in the panel's byte order so staging each row is a plain copy.
+    s_frame = heap_caps_calloc(LCD_W * LCD_H, sizeof(*s_frame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_frame) return ESP_ERR_NO_MEM;
+    s_dirty = (lcd_region_t){ 0, 0, LCD_W, LCD_H };
+    return ESP_OK;
+}
+
+uint32_t lcd_window_count(void) { return s_window_count; }
 
 esp_err_t lcd_init(void)
 {
@@ -145,7 +243,7 @@ esp_err_t lcd_init(void)
 
     s_done = xSemaphoreCreateCounting(1024, 0);
     for (int i = 0; i < 2; i++) {
-        s_bufs[i] = heap_caps_malloc(BUF_PIXELS * sizeof(uint16_t), MALLOC_CAP_DMA);
+        s_bufs[i] = heap_caps_malloc(BUF_PIXELS * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     }
     if (!s_done || !s_bufs[0] || !s_bufs[1]) {
         return ESP_ERR_NO_MEM;
@@ -158,7 +256,7 @@ esp_err_t lcd_init(void)
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
         .spi_mode = 0,
-        .trans_queue_depth = 4,
+        .trans_queue_depth = QUEUE_DEPTH,
         .on_color_trans_done = on_trans_done,
     };
     err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &io_cfg, &s_io);
@@ -189,9 +287,11 @@ esp_err_t lcd_init(void)
         return err;
     }
 
+    s_columns.start = -1;
+    s_rows.start = -1;
     lcd_fill(LCD_BLACK);  // clear RAM garbage before the panel and backlight come on
-    lcd_flush();
-    if (s_draw_error != ESP_OK) return s_draw_error;
+    err = lcd_flush();
+    if (err != ESP_OK) return err;
     err = esp_lcd_panel_disp_on_off(s_panel, true);
     if (err != ESP_OK) return err;
 
@@ -229,11 +329,24 @@ void lcd_rect(int x, int y, int w, int h, uint16_t color)
     if (w <= 0 || h <= 0 || s_draw_error != ESP_OK) {
         return;
     }
+    uint16_t pixel = swap16(color);
+    if (s_frame) {
+        if (!mark_dirty((lcd_region_t){ x, y, x + w, y + h })) return;
+        if (w == LCD_W) {
+            fill16(&s_frame[y * LCD_W], pixel, w * h);
+        } else {
+            for (int row = y; row < y + h; row++) {
+                uint16_t *dst = &s_frame[row * LCD_W + x];
+                for (int col = 0; col < w; col++) dst[col] = pixel;
+            }
+        }
+        return;
+    }
     int lines = BUF_PIXELS / w;
     if (lines > h) lines = h;
     uint16_t *buf = next_buf();
     if (!buf) return;
-    fill16(buf, swap16(color), w * lines);
+    fill16(buf, pixel, w * lines);
     // The buffer holds one solid colour, so every chunk reuses it without waiting.
     if (!begin(x, y, w, h)) return;
     for (int left = h; left > 0; left -= lines) {
@@ -261,6 +374,38 @@ static int text_scale(int scale)
     return scale;
 }
 
+static void render_text_rows(uint16_t *pixels, int stride, int width, int rows, int glyph_y,
+                             unsigned offset, const char *s, int scale, uint16_t f, uint16_t b)
+{
+    const int cw = FONT5X7_ADVANCE * scale;
+    int prev_gy = -1;
+    for (int py = 0; py < rows; py++) {
+        uint16_t *dst = &pixels[py * stride];
+        int gy = (glyph_y + py) / scale;
+        if (gy == prev_gy) {
+            // Vertical scaling: same glyph row as the line above.
+            memcpy(dst, dst - stride, width * sizeof(uint16_t));
+            continue;
+        }
+        prev_gy = gy;
+        const int mask = 1 << gy;
+        const char *character = s + offset / cw;
+        int cell_x = (int)(offset % cw);
+        for (int dx = 0; dx < width; character++) {
+            const uint8_t *glyph = font5x7_glyph(*character);
+            int sub = cell_x % scale;
+            for (int col = cell_x / scale; col < FONT5X7_ADVANCE && dx < width; col++) {
+                uint16_t v = col < FONT5X7_W && (glyph[col] & mask) ? f : b;
+                int run = scale - sub;
+                if (run > width - dx) run = width - dx;
+                while (run--) dst[dx++] = v;
+                sub = 0;
+            }
+            cell_x = 0;
+        }
+    }
+}
+
 int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg)
 {
     scale = text_scale(scale);
@@ -276,42 +421,24 @@ int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg)
     const int top = y < 0 ? 0 : y;
     const int bottom = y + ch > LCD_H ? LCD_H : y + ch;
     const int width = right - left;
-    const int max_rows = BUF_PIXELS / width;
     const unsigned offset = (unsigned)((int64_t)left - x);
     uint16_t f = swap16(fg), b = swap16(bg);
 
+    if (s_frame) {
+        if (mark_dirty((lcd_region_t){ left, top, right, bottom })) {
+            render_text_rows(&s_frame[top * LCD_W + left], LCD_W, width, bottom - top,
+                             top - y, offset, s, scale, f, b);
+        }
+        return next_x;
+    }
+    const int max_rows = BUF_PIXELS / width;
     if (!begin(left, top, width, bottom - top)) return next_x;
     // Render in horizontal bands, alternating buffers so rendering overlaps the DMA.
     for (int row = top; row < bottom; row += max_rows) {
         int rows = bottom - row < max_rows ? bottom - row : max_rows;
         uint16_t *buf = next_buf();
         if (!buf) break;
-        int prev_gy = -1;
-        for (int py = 0; py < rows; py++) {
-            uint16_t *dst = &buf[py * width];
-            int gy = (row + py - y) / scale;
-            if (gy == prev_gy) {
-                // Vertical scaling: same glyph row as the line above.
-                memcpy(dst, dst - width, width * sizeof(uint16_t));
-                continue;
-            }
-            prev_gy = gy;
-            const int mask = 1 << gy;
-            const char *character = s + offset / cw;
-            int cell_x = (int)(offset % cw);
-            for (int dx = 0; dx < width; character++) {
-                const uint8_t *glyph = font5x7_glyph(*character);
-                int sub = cell_x % scale;
-                for (int col = cell_x / scale; col < FONT5X7_ADVANCE && dx < width; col++) {
-                    uint16_t v = col < FONT5X7_W && (glyph[col] & mask) ? f : b;
-                    int run = scale - sub;
-                    if (run > width - dx) run = width - dx;
-                    while (run--) dst[dx++] = v;
-                    sub = 0;
-                }
-                cell_x = 0;
-            }
-        }
+        render_text_rows(buf, width, width, rows, row - y, offset, s, scale, f, b);
         if (!send(rows * width)) break;
     }
     return next_x;
@@ -340,6 +467,8 @@ void lcd_rect(int x, int y, int w, int h, uint16_t color) {}
 void lcd_frame(int x, int y, int w, int h, int t, uint16_t color) {}
 int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg) { return x; }
 int lcd_text_width(const char *s, int scale) { return 0; }
-void lcd_flush(void) {}
+esp_err_t lcd_enable_framebuffer(void) { return ESP_ERR_NOT_SUPPORTED; }
+esp_err_t lcd_flush(void) { return ESP_ERR_NOT_SUPPORTED; }
+uint32_t lcd_window_count(void) { return 0; }
 
 #endif

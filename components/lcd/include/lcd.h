@@ -5,8 +5,7 @@
 #include "esp_err.h"
 
 // Built-in ILI9341 colour LCD (boards with CONFIG_BOARD_LCD_ILI9341), landscape 320x240.
-// Drawing goes straight to the panel through a small DMA line buffer; there is no
-// framebuffer, so each call is visible as soon as it returns.
+// Drawing streams through two DMA buffers by default. Call the drawing API from one task.
 
 // RGB565 colour from 8-bit components.
 #define LCD_RGB(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
@@ -37,5 +36,12 @@ void lcd_frame(int x, int y, int w, int h, int thick, uint16_t color);     // ou
 int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg);
 int lcd_text_width(const char *s, int scale);
 
-// Drawing calls return once their pixels are queued for DMA. Wait until everything has been sent.
-void lcd_flush(void);
+// Start a black RGB565 framebuffer in PSRAM. Call lcd_flush() to present a drawing update.
+// A failed allocation leaves direct drawing active.
+esp_err_t lcd_enable_framebuffer(void);
+
+// Present changed framebuffer regions, wait for DMA, and return any latched transfer error.
+esp_err_t lcd_flush(void);
+
+// Number of display windows opened since initialization (for benchmarking).
+uint32_t lcd_window_count(void);

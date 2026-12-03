@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 set(APP_COMPONENTS board font lcd touch)
+if(LCD_DEMO_FRAMEBUFFER)
+    set(APP_SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/framebuffer.defaults")
+endif()
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/app.cmake)
 project(lcd_demo)

@@ -4,6 +4,7 @@
 #   ./idf.sh <board> <app> <idf.py args...>   e.g. ./idf.sh xiao_esp32c6 hello_world build flash monitor -p /dev/cu.usbmodem1101
 #   ./idf.sh all build [board...]             build every app for every (or the given) board, print a matrix
 #   ./idf.sh list                             list boards and apps
+#   LCD_FRAMEBUFFER=1 ./idf.sh fnk0104b lcd_demo build   enable the PSRAM framebuffer demo
 #
 # Runs: idf.py -C <app> -B <app>/build-<board> -DBOARD=<board> -DIDF_TARGET=<board target> -DSDKCONFIG=<app>/sdkconfig.<board>
 #
@@ -20,6 +21,7 @@ board_target() { sed -n 's/^CONFIG_IDF_TARGET="\(.*\)"$/\1/p' "boards/$1/board.d
 idf_for() {  # idf_for <board> <app> <idf.py args...>
     local b="$1" a="$2"; shift 2
     local suffix= outputs= feature
+    local options=()
     if [ "$a" = pir ]; then
         local requested="${PIR_OUTPUTS-led,httpd,oled}"
         local valid='^(none|(led|httpd|oled|zigbee)(,(led|httpd|oled|zigbee))*)$'
@@ -36,9 +38,16 @@ idf_for() {  # idf_for <board> <app> <idf.py args...>
         if [ "$outputs" != led,httpd,oled ]; then
             suffix="-${outputs//,/-}"
         fi
+    elif [ "$a" = lcd_demo ] && [ "${LCD_FRAMEBUFFER:-0}" = 1 ]; then
+        if [ "$b" != fnk0104b ]; then
+            echo "LCD_FRAMEBUFFER=1 requires the fnk0104b board profile." >&2
+            return 2
+        fi
+        suffix=-framebuffer
+        options+=(-DLCD_DEMO_FRAMEBUFFER=ON)
     fi
     PIR_OUTPUTS="$outputs" idf.py -C "$a" -B "$a/build-$b$suffix" -DBOARD="$b" -DIDF_TARGET="$(board_target "$b")" \
-        -DSDKCONFIG="$ROOT/$a/sdkconfig.$b$suffix" "$@"
+        -DSDKCONFIG="$ROOT/$a/sdkconfig.$b$suffix" ${options[@]+"${options[@]}"} "$@"
 }
 apps() { grep -l 'cmake/app.cmake' */CMakeLists.txt 2>/dev/null | xargs -n1 dirname; }
 
