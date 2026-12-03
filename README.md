@@ -25,9 +25,12 @@ To change a board's pins or LED type (`CONFIG_BOARD_LED_TYPE_NONE` / `_GPIO` / `
 |---|---|
 | [`adc_oled/`](adc_oled/) | Displays the GPIO36 analog input as a raw ADC count and horizontal bar on the SSD1306 OLED |
 | [`hello_world/`](hello_world/) | Prints `Hello world!` and chip info, then blinks the LEDs once per second |
-| [`lcd_demo/`](lcd_demo/) | Shows a color test on the FNK0104B, then opens a drawing canvas on the first tap. BOOT clears the canvas. |
+| [`lcd_demo/`](lcd_demo/) | Swipe between a full-screen JPEG and RGB rings on the FNK0104B. Tap to draw. BOOT clears the canvas and the Gallery button returns to the demos. |
 | [`oled_demo/`](oled_demo/) | Boot animation on a 0.96" SSD1306 OLED, then flashes the screen white/black every second |
 | [`pir/`](pir/) | HC-SR501 motion sensor with selectable LED, HTTP dashboard, OLED, and Zigbee outputs |
+
+The LCD demo's [Cosmic Cliffs photograph](lcd_demo/main/cosmic_cliffs.jpg) is cropped
+to 320×240. Image credit NASA, ESA, CSA, and STScI. [Original Webb image](https://science.nasa.gov/asset/webb/cosmic-cliffs-in-the-carina-nebula-nircam-image/).
 
 ## Requirements
 - ESP-IDF v6.1.1 installed, with its environment loaded so `idf.py` is on your `PATH`

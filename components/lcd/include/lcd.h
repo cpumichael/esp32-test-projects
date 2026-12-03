@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
 
@@ -30,6 +31,10 @@ void lcd_backlight(bool on);
 void lcd_fill(uint16_t color);
 void lcd_rect(int x, int y, int w, int h, uint16_t color);                 // filled, clipped
 void lcd_frame(int x, int y, int w, int h, int thick, uint16_t color);     // outline
+
+// Draw one full-screen RGB565 image, high byte first and rows top to bottom.
+// Copies every pixel before returning. Call lcd_flush() to finish presentation.
+esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes);
 
 // 5x7 font scaled by `scale`; each character cell is 6*scale x 7*scale, background filled.
 // Returns the x after the text.

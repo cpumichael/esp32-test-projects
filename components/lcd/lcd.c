@@ -150,29 +150,34 @@ static void fill16(uint16_t *dst, uint16_t c, int n)
     }
 }
 
-static bool present_dirty(void)
+static bool present_region(lcd_region_t region, const uint16_t *pixels, int stride)
 {
-    const lcd_region_t region = s_dirty;
     int width = region.right - region.left;
-    if (width == 0) return true;
-
     int max_rows = BUF_PIXELS / width;
-    for (int row = region.top; row < region.bottom; row += max_rows) {
+    for (int row = 0; row < region.bottom - region.top; row += max_rows) {
         uint16_t *buf = next_buf();
         if (!buf) return false;
-        int rows = region.bottom - row;
+        int rows = region.bottom - region.top - row;
         if (rows > max_rows) rows = max_rows;
-        if (width == LCD_W) {
-            memcpy(buf, &s_frame[row * LCD_W], rows * width * sizeof(*buf));
+        if (width == stride) {
+            memcpy(buf, &pixels[row * stride], rows * width * sizeof(*buf));
         } else {
             for (int i = 0; i < rows; i++) {
-                memcpy(&buf[i * width], &s_frame[(row + i) * LCD_W + region.left], width * sizeof(*buf));
+                memcpy(&buf[i * width], &pixels[(row + i) * stride], width * sizeof(*buf));
             }
         }
         // Re-address each band. An interrupted SPI write can leave the panel's
         // GRAM cursor out of step with the framebuffer on the next transaction.
-        if (!begin(region.left, row, width, rows) || !send(rows * width)) return false;
+        if (!begin(region.left, region.top + row, width, rows) || !send(rows * width)) return false;
     }
+    return true;
+}
+
+static bool present_dirty(void)
+{
+    const lcd_region_t region = s_dirty;
+    if (region.left == region.right) return true;
+    if (!present_region(region, &s_frame[region.top * LCD_W + region.left], LCD_W)) return false;
     s_dirty = (lcd_region_t){0};
     return true;
 }
@@ -359,6 +364,22 @@ void lcd_fill(uint16_t color)
     lcd_rect(0, 0, LCD_W, LCD_H, color);
 }
 
+esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes)
+{
+    if (!s_panel) return ESP_ERR_INVALID_STATE;
+    if (s_draw_error != ESP_OK) return s_draw_error;
+    if (!pixels || size_bytes != LCD_W * LCD_H * sizeof(*pixels)) return ESP_ERR_INVALID_ARG;
+
+    const lcd_region_t screen = { 0, 0, LCD_W, LCD_H };
+    if (s_frame) {
+        memcpy(s_frame, pixels, size_bytes);
+        s_dirty = screen;
+    } else {
+        present_region(screen, pixels, LCD_W);
+    }
+    return s_draw_error;
+}
+
 void lcd_frame(int x, int y, int w, int h, int t, uint16_t color)
 {
     lcd_rect(x, y, w, t, color);
@@ -463,6 +484,7 @@ int lcd_width(void) { return 0; }
 int lcd_height(void) { return 0; }
 void lcd_backlight(bool on) {}
 void lcd_fill(uint16_t color) {}
+esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes) { return ESP_ERR_NOT_SUPPORTED; }
 void lcd_rect(int x, int y, int w, int h, uint16_t color) {}
 void lcd_frame(int x, int y, int w, int h, int t, uint16_t color) {}
 int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg) { return x; }

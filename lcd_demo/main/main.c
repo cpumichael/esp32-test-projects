@@ -6,15 +6,22 @@
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "jpeg_decoder.h"
 #include "board.h"
 #include "lcd.h"
 #include "touch.h"
 
 static const char *TAG = "lcd_demo";
+extern const uint8_t cosmic_cliffs_start[] asm("_binary_cosmic_cliffs_jpg_start");
+extern const uint8_t cosmic_cliffs_end[] asm("_binary_cosmic_cliffs_jpg_end");
 
 #define BOOT_BUTTON_GPIO 0   // the BOOT button doubles as a GPIO after boot; clears the screen
 #define POLL_MS          20
 #define DOT_R            6
+#define SWIPE_MIN_PX     42
+#define TAP_SLOP_PX      12
+#define GALLERY_BUTTON_W 60
+#define GALLERY_BUTTON_H 25
 
 static void delay_ms(int ms)
 {
@@ -149,10 +156,105 @@ static bool intro(void)
     return flush_display();
 }
 
+static esp_err_t show_photo(void)
+{
+    const int width = lcd_width(), height = lcd_height();
+    const size_t frame_bytes = (size_t)width * height * sizeof(uint16_t);
+    uint16_t *pixels = malloc(frame_bytes);
+    if (!pixels) return ESP_ERR_NO_MEM;
+
+    esp_jpeg_image_cfg_t image = {
+        .indata = (uint8_t *)cosmic_cliffs_start,
+        .indata_size = cosmic_cliffs_end - cosmic_cliffs_start,
+        .outbuf = (uint8_t *)pixels,
+        .outbuf_size = frame_bytes,
+        .out_format = JPEG_IMAGE_FORMAT_RGB565,
+        .out_scale = JPEG_IMAGE_SCALE_0,
+        .flags.swap_color_bytes = 1,
+    };
+    esp_jpeg_image_output_t output;
+    esp_err_t err = esp_jpeg_decode(&image, &output);
+    if (err == ESP_OK) {
+        if (output.width != width || output.height != height || output.output_len != frame_bytes) {
+            err = ESP_ERR_INVALID_SIZE;
+        } else {
+            err = lcd_draw_rgb565_frame(pixels, frame_bytes);
+        }
+    }
+    free(pixels);
+    return err;
+}
+
+static esp_err_t show_gradients(void)
+{
+    const int width = lcd_width(), height = lcd_height();
+    const size_t frame_bytes = (size_t)width * height * sizeof(uint16_t);
+    uint16_t *pixels = malloc(frame_bytes);
+    if (!pixels) return ESP_ERR_NO_MEM;
+
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            int dx = x - width / 2, dy = y - height / 2;
+            unsigned ring = ((dx * dx + dy * dy) >> 6) & 31;
+            unsigned shade = ring < 16 ? ring + 16 : 47 - ring;
+            uint16_t color = LCD_RGB((x * 255 / (width - 1)) * shade / 31,
+                                    (y * 255 / (height - 1)) * shade / 31,
+                                    (255 - x * 255 / (width - 1)) * shade / 31);
+            pixels[y * width + x] = __builtin_bswap16(color);
+        }
+    }
+    esp_err_t err = lcd_draw_rgb565_frame(pixels, frame_bytes);
+    free(pixels);
+    return err;
+}
+
+static bool gallery(void)
+{
+    bool photo = true;
+    int x, y;
+    while (true) {
+        esp_err_t err = photo ? show_photo() : show_gradients();
+        if (err == ESP_OK) {
+            center_text(lcd_height() - 11,
+                        photo ? "Cosmic Cliffs | Swipe left | Tap to draw"
+                              : "RGB rings | Swipe right | Tap to draw",
+                        1, LCD_WHITE, LCD_BLACK);
+            if (!flush_display()) return false;
+            ESP_LOGI(TAG, "Gallery: %s", photo ? "Cosmic Cliffs" : "RGB rings");
+        } else {
+            ESP_LOGW(TAG, "Could not show gallery page: %s", esp_err_to_name(err));
+            lcd_fill(LCD_BLACK);
+            center_text(110, "Tap to draw", 2, LCD_WHITE, LCD_BLACK);
+            if (!flush_display()) return false;
+        }
+
+        while (true) {
+            while (!touch_read(&x, &y, NULL, NULL)) delay_ms(POLL_MS);
+            const int start_x = x, start_y = y;
+            int dx = 0, dy = 0, max_motion = 0;
+            do {
+                dx = x - start_x;
+                dy = y - start_y;
+                int motion = abs(dx) + abs(dy);
+                if (motion > max_motion) max_motion = motion;
+                delay_ms(POLL_MS);
+            } while (touch_read(&x, &y, NULL, NULL));
+
+            if (max_motion <= TAP_SLOP_PX) return true;
+            if (err == ESP_OK && abs(dx) >= SWIPE_MIN_PX && abs(dx) >= 2 * abs(dy) &&
+                ((photo && dx < 0) || (!photo && dx > 0))) {
+                photo = !photo;
+                break;
+            }
+        }
+    }
+}
+
 static void touch_screen_ready(void)
 {
     lcd_fill(LCD_BLACK);
     lcd_frame(0, 0, lcd_width(), lcd_height(), 1, LCD_GREY);
+    lcd_text(lcd_width() - 53, 8, "Gallery", 1, LCD_CYAN, LCD_BLACK);
     lcd_text(6, lcd_height() - 12, "draw with your finger - BOOT button clears", 1, LCD_GREY, LCD_BLACK);
 }
 
@@ -191,6 +293,69 @@ static void draw_stroke(int from_x, int from_y, int x, int y, uint16_t color)
         }
     }
     lcd_rect(left, top, width, height, color);
+}
+
+static bool draw_canvas(void)
+{
+    int x, y, rx, ry;
+    draw_timing_t start = start_timing();
+    touch_screen_ready();
+    if (!flush_display()) return false;
+    log_draw_time("Canvas clear and frame", start, 1);
+
+    static const uint16_t palette[] = { LCD_RED, LCD_GREEN, LCD_BLUE, LCD_YELLOW, LCD_CYAN, LCD_MAGENTA, LCD_WHITE };
+    const int ncolors = sizeof(palette) / sizeof(palette[0]);
+    int color = 0;
+    bool down = false;
+    bool first_update = true;
+    int last_x = 0, last_y = 0;
+    char label[32];
+
+    while (true) {
+        if (gpio_get_level(BOOT_BUTTON_GPIO) == 0) {
+            ESP_LOGI(TAG, "BOOT pressed: clearing");
+            touch_screen_ready();
+            if (!flush_display()) return false;
+            down = false;
+            board_leds_set(false);
+            while (gpio_get_level(BOOT_BUTTON_GPIO) == 0) {
+                delay_ms(POLL_MS);
+            }
+        }
+
+        bool now = touch_read(&x, &y, &rx, &ry);
+        if (now && !down && x >= lcd_width() - GALLERY_BUTTON_W && y < GALLERY_BUTTON_H) {
+            do {
+                delay_ms(POLL_MS);
+            } while (touch_read(&x, &y, NULL, NULL));
+            return true;
+        }
+        if (now && (!down || x != last_x || y != last_y)) {
+            if (first_update) start = start_timing();
+            if (!down) {
+                color = (color + 1) % ncolors;
+                board_leds_set(true);
+                ESP_LOGI(TAG, "Touch down at screen (%d, %d), raw (%d, %d)", x, y, rx, ry);
+                lcd_rect(x - DOT_R, y - DOT_R, 2 * DOT_R, 2 * DOT_R, palette[color]);
+            } else {
+                draw_stroke(last_x, last_y, x, y, palette[color]);
+            }
+            snprintf(label, sizeof(label), "x=%3d y=%3d", x, y);
+            lcd_text(6, 6, label, 2, LCD_WHITE, LCD_BLACK);
+            if (!flush_display()) return false;
+            if (first_update) {
+                log_draw_time("First touch update", start, 1);
+                first_update = false;
+            }
+            last_x = x;
+            last_y = y;
+        } else if (!now && down) {
+            board_leds_set(false);
+            ESP_LOGI(TAG, "Touch up at screen (%d, %d)", last_x, last_y);
+        }
+        down = now;
+        delay_ms(POLL_MS);
+    }
 }
 
 void app_main(void)
@@ -233,61 +398,6 @@ void app_main(void)
         return;
     }
 
-    // Wait for the first touch on the title card, then switch to the drawing screen.
-    int x, y, rx, ry;
-    while (!touch_read(&x, &y, &rx, &ry)) {
-        delay_ms(POLL_MS);
-    }
-    draw_timing_t start = start_timing();
-    touch_screen_ready();
-    if (!flush_display()) return;
-    log_draw_time("Canvas clear and frame", start, 1);
-
-    static const uint16_t palette[] = { LCD_RED, LCD_GREEN, LCD_BLUE, LCD_YELLOW, LCD_CYAN, LCD_MAGENTA, LCD_WHITE };
-    const int ncolors = sizeof(palette) / sizeof(palette[0]);
-    int color = 0;
-    bool down = false;
-    bool first_update = true;
-    int last_x = 0, last_y = 0;
-    char label[32];
-
-    while (true) {
-        if (gpio_get_level(BOOT_BUTTON_GPIO) == 0) {
-            ESP_LOGI(TAG, "BOOT pressed: clearing");
-            touch_screen_ready();
-            if (!flush_display()) return;
-            down = false;
-            board_leds_set(false);
-            while (gpio_get_level(BOOT_BUTTON_GPIO) == 0) {
-                delay_ms(POLL_MS);
-            }
-        }
-
-        bool now = touch_read(&x, &y, &rx, &ry);
-        if (now && (!down || x != last_x || y != last_y)) {
-            if (first_update) start = start_timing();
-            if (!down) {
-                color = (color + 1) % ncolors;
-                board_leds_set(true);
-                ESP_LOGI(TAG, "Touch down at screen (%d, %d), raw (%d, %d)", x, y, rx, ry);
-                lcd_rect(x - DOT_R, y - DOT_R, 2 * DOT_R, 2 * DOT_R, palette[color]);
-            } else {
-                draw_stroke(last_x, last_y, x, y, palette[color]);
-            }
-            snprintf(label, sizeof(label), "x=%3d y=%3d", x, y);
-            lcd_text(6, 6, label, 2, LCD_WHITE, LCD_BLACK);
-            if (!flush_display()) return;
-            if (first_update) {
-                log_draw_time("First touch update", start, 1);
-                first_update = false;
-            }
-            last_x = x;
-            last_y = y;
-        } else if (!now && down) {
-            board_leds_set(false);
-            ESP_LOGI(TAG, "Touch up at screen (%d, %d)", last_x, last_y);
-        }
-        down = now;
-        delay_ms(POLL_MS);
-    }
+    delay_ms(1500);
+    while (gallery() && draw_canvas()) {}
 }

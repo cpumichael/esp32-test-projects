@@ -36,10 +36,10 @@ Filling a 6,400-pixel buffer takes the CPU a few microseconds, while sending it 
    - With `scale > 1`, each glyph row repeats `scale` times. Repeated rows are now copied with `memcpy` from the row above instead of being drawn again.
    - The inner loop writes runs of `scale` pixels per glyph column, so there's no division per pixel any more.
 5. **Two pixels per store.** `fill16()` writes two pixels at a time with 32-bit stores. The buffers come from `heap_caps_malloc` and are 4-byte aligned.
-6. **SPI at 80 MHz** (`CONFIG_BOARD_LCD_SPI_HZ=80000000` in `boards/fnk0104b/board.defaults`).
+6. **Experimental SPI at 80 MHz**.
    - GPIO 10, 11, 12 and 13 are the ESP32-S3's dedicated SPI2 pins (CS, MOSI, SCLK, MISO), so 80 MHz is possible without going through the GPIO matrix.
    - This is faster than the ILI9341 datasheet's write clock, but these panels usually cope. Freenove's TFT_eSPI setup uses 40 MHz.
-   - If you see speckles, shifted lines or wrong colours, go back to 60 or 40 MHz.
+   - The board profile uses 40 MHz after corruption appeared on the color bars and touch canvas during testing at 80 MHz. An existing generated sdkconfig can retain the old value.
 
 ## Error handling
 
@@ -70,11 +70,11 @@ LCD_FRAMEBUFFER=1 ./idf.sh fnk0104b lcd_demo build
 LCD_FRAMEBUFFER=1 ./idf.sh fnk0104b lcd_demo flash -p /dev/cu.usbmodem101
 ```
 
-The wrapper gives the framebuffer demo its own build directory and sdkconfig. It enables 80 MHz octal PSRAM, runs the benchmark in both modes at the same 80 MHz LCD SPI clock, then uses the framebuffer for the touch demo. The regular build uses direct drawing.
+The wrapper gives the framebuffer demo its own build directory and sdkconfig. It enables 80 MHz octal PSRAM, runs the benchmark in both modes at the same board-configured LCD SPI clock, then uses the framebuffer for the touch demo. The regular build uses direct drawing.
 
 The framebuffer holds 150 KiB of RGB565 pixels in panel byte order. Nearby writes share a dirty rectangle. When merging would send too much of the space between writes, the driver queues the current rectangle and starts another. Both paths send pixels through the same two internal DMA buffers. The framebuffer opens a separate panel window for each DMA band so any loss of cursor alignment stays within the affected band. `lcd_flush()` queues any pending region and waits for all SPI transfers.
 
-Measured on the FNK0104B, including DMA completion after each sample:
+Measured on the FNK0104B at 80 MHz LCD SPI, including DMA completion after each sample:
 
 | Workload | Direct | PSRAM framebuffer | Windows per sample, direct → PSRAM |
 |---|---:|---:|---:|
@@ -88,3 +88,5 @@ Measured on the FNK0104B, including DMA completion after each sample:
 | Moving 24×24 sprite | 0.487 ms | 0.366 ms | 2 → 1 |
 
 The sprite moves 6 pixels per sample. Its erase and redraw are composited before the panel transfer. The panel still scans independently of SPI updates, so tearing is possible.
+
+At the board profile's 40 MHz setting, the diagonal stroke took 2.639 ms direct and 1.829 ms with the framebuffer. The moving sprite took 0.718 ms direct and 0.510 ms with the framebuffer.
