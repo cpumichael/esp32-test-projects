@@ -63,6 +63,7 @@ ESP-IDF apps for several boards. Each app is a standalone ESP-IDF project, they 
 - Commits: no Co-Authored-By / attribution trailers.
 
 ## Hardware notes
+- Board and kit references: [Freenove FNK0104B](tools/agents/skills/Freenove-FNK0104B.md), [LAFVIN ESP32 starter kit](tools/agents/skills/LAFVIN-ESP32-Basic-Starter-Kit.md), and [Seeed XIAO ESP32C6](tools/agents/skills/Seeed-XIAO-ESP32C6.md).
 - OLED: SSD1306 0.96" 128x64, I2C 0x3C, powered from **3.3V** (not 5 V); SDA/SCL per board profile (esp32s: GPIO21/22).
 - HC-SR501: powered from VIN/5V; OUT is a 3.3 V digital signal, HIGH while it detects motion. The hold time and sensitivity are set by the trimmer pots on the sensor, not in firmware. It needs ~30–60 s to warm up after power-on.
 - External LED: GPIO → 220–330 Ω → LED anode, cathode → GND.
