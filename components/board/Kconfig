@@ -50,6 +50,13 @@ menu "Board"
         help
             Must be an ADC-capable pin on the chip (ESP32: GPIO36 = ADC1_CH0).
 
+    config BOARD_ADC_CAL_BUTTON_GPIO
+        int "ADC calibration button GPIO (-1 = none)"
+        range -1 48
+        default -1
+        help
+            Optional active-low button connected between this GPIO and ground.
+
     config BOARD_I2C_SDA_GPIO
         int "I2C SDA GPIO"
         range 0 48

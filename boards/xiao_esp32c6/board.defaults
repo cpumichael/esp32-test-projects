@@ -9,6 +9,8 @@ CONFIG_BOARD_EXT_LED_GPIO=-1
 # External signal assignments: D3 for PIR and D2 for ADC.
 CONFIG_BOARD_PIR_GPIO=21
 CONFIG_BOARD_ADC_GPIO=2
+# D3 is used by adc_oled as an active-low calibration button.
+CONFIG_BOARD_ADC_CAL_BUTTON_GPIO=21
 # I2C on D4 and D5.
 CONFIG_BOARD_I2C_SDA_GPIO=22
 CONFIG_BOARD_I2C_SCL_GPIO=23

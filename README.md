@@ -23,7 +23,7 @@ To change a board's pins or LED type (`CONFIG_BOARD_LED_TYPE_NONE` / `_GPIO` / `
 
 | App | What it does |
 |---|---|
-| [`adc_oled/`](adc_oled/) | Displays the GPIO36 analog input as a raw ADC count and horizontal bar on the SSD1306 OLED |
+| [`adc_oled/`](adc_oled/) | Displays an analog input as an ADC count and bar. On the XIAO ESP32-C6, hold a button on D3 to calibrate pot endpoints, saved across reboots. |
 | [`hello_world/`](hello_world/) | Prints `Hello world!` and chip info, then blinks the LEDs once per second |
 | [`lcd_demo/`](lcd_demo/) | Swipe between a full-screen JPEG and RGB rings on the FNK0104B. Tap to draw. BOOT clears the canvas and the Gallery button returns to the demos. |
 | [`oled_demo/`](oled_demo/) | Boot animation on a 0.96" SSD1306 OLED, then flashes the screen white/black every second |
@@ -75,7 +75,7 @@ Opening the monitor resets the board, so you see the startup messages first.
 **Note:** the wiring tables below give the `esp32s` pins. For the other boards, use the matching row from the [Boards](#boards) pin table.
 
 ## adc_oled
-Connect the analog signal to GPIO36 and share ground with the ESP32. Use the same [OLED wiring](#wiring) as `oled_demo`. The screen updates every 100 ms with an average of 16 readings. Both the number and the bar show raw 12-bit ADC counts, with an empty bar at `0` and a full bar at `4095`.
+Connect the analog signal to GPIO36 and share ground with the ESP32. Use the same [OLED wiring](#wiring) as `oled_demo`. The screen updates every 100 ms with an average of 16 readings. Before calibration, the display shows raw ADC counts. After calibration, it maps the measured endpoints to `0`–`4096`. On the XIAO ESP32-C6, connect a normally open button between D3 (GPIO21) and GND. Press it to capture the fully open and fully closed pot endpoints. The calibration is saved across reboots.
 
 ## hello_world
 The quickest check for a new board: the log shows the board name, chip, cores and flash even if the LED settings are wrong. On a WS2812 board the RGB LED blinks dim white. If no LED blinks, fix `CONFIG_BOARD_LED_*` in the board's `board.defaults`.
@@ -212,7 +212,7 @@ idf.sh               ./idf.sh <board> <app> <idf.py args>
 components/board/    shared code: pin config (Kconfig), LED helpers (GPIO or WS2812), chip info
 components/wifi/     shared code: Wi-Fi station with auto-reconnect, mDNS hostname
 components/oled/     shared code: SSD1306 OLED over I2C, 1-bit framebuffer, 5x7 font
-adc_oled/            analog input → OLED number + bar
+adc_oled/            analog input → OLED number + bar; XIAO C6 endpoint calibration
 hello_world/         hello world app (CMakeLists.txt, sdkconfig.defaults, main/)
 oled_demo/           OLED boot intro + white/black flash
 pir/                 PIR sensor with selectable LED, HTTP, OLED, and Zigbee outputs
