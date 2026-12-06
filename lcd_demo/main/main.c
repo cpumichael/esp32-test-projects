@@ -124,17 +124,17 @@ static bool benchmark(const char *mode)
 
     start = start_timing();
     for (int i = 0; i < 10; i++) {
-        lcd_text_font(4, 20, "The quick brown fox jumps", &font_sans16, LCD_WHITE, LCD_BLACK);
+        lcd_text_font(4, 20, "The quick brown fox jumps", &font_atkinson16, LCD_WHITE, LCD_BLACK);
         if (!flush_display()) return false;
     }
-    log_draw_time("Benchmark sans16 25 chars", start, 10);
+    log_draw_time("Benchmark atkinson16 25 chars", start, 10);
 
     start = start_timing();
     for (int i = 0; i < 10; i++) {
-        lcd_text_font(40, 60, "100%", &font_sans_bold40, LCD_YELLOW, LCD_BLACK);
+        lcd_text_font(40, 60, "100%", &font_atkinson_bold40, LCD_YELLOW, LCD_BLACK);
         if (!flush_display()) return false;
     }
-    log_draw_time("Benchmark bold40 4 chars", start, 10);
+    log_draw_time("Benchmark atkinson bold40 4 chars", start, 10);
 
     start = start_timing();
     for (int i = 0; i < 10; i++) {
@@ -326,10 +326,10 @@ static void label_in_box(box_t b, const char *s, const font_t *f, uint16_t fg, u
 static void status_bar(const char *title, const char *right)
 {
     lcd_rect(0, 0, lcd_width(), 26, T->surface);
-    lcd_text_font(8, 4, title, &font_sans16, T->text, T->surface);
+    lcd_text_font(8, 4, title, &font_atkinson16, T->text, T->surface);
     if (right) {
-        lcd_text_font(lcd_width() - 8 - lcd_text_font_width(right, &font_sans14), 5, right,
-                      &font_sans14, T->dim, T->surface);
+        lcd_text_font(lcd_width() - 8 - lcd_text_font_width(right, &font_atkinson14), 5, right,
+                      &font_atkinson14, T->dim, T->surface);
     }
 }
 
@@ -346,7 +346,7 @@ static void draw_button(box_t b, const char *label, int style, bool pressed)
     }
     if (pressed) fill = lcd_mix(fill, T->text, PRESS_MIX);
     lcd_round_box(b.x, b.y, b.w, b.h, BTN_R, border == fill ? 0 : 2, border, fill, T->bg);
-    label_in_box(b, label, &font_sans16, text, fill);
+    label_in_box(b, label, &font_atkinson16, text, fill);
 }
 
 static void draw_buttons(int pressed)
@@ -388,10 +388,10 @@ static void draw_slider(int percent, int old_percent)
     // Right-aligned readout; clear only the space to its left so the digits don't flicker.
     char value[8];
     snprintf(value, sizeof(value), "%d%%", percent);
-    int w = lcd_text_font_width(value, &font_sans_bold40);
-    const int box_left = VALUE_RIGHT - lcd_text_font_width("100%", &font_sans_bold40) - 4;
-    lcd_rect(box_left, VALUE_Y, VALUE_RIGHT - w - box_left, lcd_font_height(&font_sans_bold40), T->bg);
-    lcd_text_font(VALUE_RIGHT - w, VALUE_Y, value, &font_sans_bold40, T->text, T->bg);
+    int w = lcd_text_font_width(value, &font_atkinson_bold40);
+    const int box_left = VALUE_RIGHT - lcd_text_font_width("100%", &font_atkinson_bold40) - 4;
+    lcd_rect(box_left, VALUE_Y, VALUE_RIGHT - w - box_left, lcd_font_height(&font_atkinson_bold40), T->bg);
+    lcd_text_font(VALUE_RIGHT - w, VALUE_Y, value, &font_atkinson_bold40, T->text, T->bg);
 }
 
 static int slider_percent(void)
@@ -407,12 +407,12 @@ static void show_widgets(void)
     draw_icon(lcd_width() - 44, 5, ICON_BATTERY, LCD_GREEN, T->surface);
     draw_icon(lcd_width() - 24, 5, ICON_GEAR, T->dim, T->surface);
 
-    lcd_text_font(16, 44, "Brightness", &font_sans16, T->dim, T->bg);
+    lcd_text_font(16, 44, "Brightness", &font_atkinson16, T->dim, T->bg);
     s_slider_value = true;
     draw_slider(slider_percent(), -1);
     draw_buttons(-1);
 
-    lcd_text_font(16, 168, "Sans 24 Abc", &font_sans24, T->text, T->bg);
+    lcd_text_font(16, 168, "Atkinson 24 Abc", &font_atkinson24, T->text, T->bg);
     static uint16_t thumb[64 * 40];
     for (int y = 0; y < 40; y++) {
         for (int x = 0; x < 64; x++) {
@@ -421,8 +421,8 @@ static void show_widgets(void)
     }
     lcd_round_frame(238, 164, 68, 44, 4, 2, T->dim, T->bg);
     lcd_bitmap(240, 166, 64, 40, thumb);
-    lcd_text_font(16, 202, "Sans 14: The quick brown fox jumps", &font_sans14, T->dim, T->bg);
-    lcd_text_font(16, 222, "Swipe for Fonts and Themes | Draw: canvas", &font_sans12, T->dim, T->bg);
+    lcd_text_font(16, 202, "Atkinson 14: The quick brown fox", &font_atkinson14, T->dim, T->bg);
+    lcd_text_font(16, 222, "Swipe for Fonts and Themes | Draw: canvas", &font_atkinson12, T->dim, T->bg);
 }
 
 // ---- Gamma test page: ramps, shadow/highlight steps and dither patches; tap for the next curve ----
@@ -444,7 +444,7 @@ static void show_gamma(void)
     lcd_fill(LCD_BLACK);
     char title[48];
     snprintf(title, sizeof(title), "Gamma: %s  (tap: next curve)", lcd_gamma_name(lcd_get_gamma()));
-    lcd_text_font(6, 2, title, &font_sans14, LCD_WHITE, LCD_BLACK);
+    lcd_text_font(6, 2, title, &font_atkinson14, LCD_WHITE, LCD_BLACK);
 
     // 16 grey steps, then smooth ramps: grey, red, green, blue.
     for (int i = 0; i < 16; i++) {
@@ -479,8 +479,8 @@ static void show_gamma(void)
         lcd_bitmap(x, 164, 52, 28, dither);
         int g = patches[i].grey;
         lcd_rect(x, 192, 52, 28, LCD_RGB(g, g, g));
-        lcd_text_font(x + (52 - lcd_text_font_width(patches[i].label, &font_sans12)) / 2, 223,
-                      patches[i].label, &font_sans12, LCD_WHITE, LCD_BLACK);
+        lcd_text_font(x + (52 - lcd_text_font_width(patches[i].label, &font_atkinson12)) / 2, 223,
+                      patches[i].label, &font_atkinson12, LCD_WHITE, LCD_BLACK);
     }
 }
 
@@ -505,36 +505,36 @@ static int s_pair;
 
 static void show_fonts(void)
 {
-    const uint16_t fg = PAIRS[s_pair].fg, bg = PAIRS[s_pair].bg;
-    char right[24];
+    const uint16_t fg = PAIRS[s_pair].fg, bg = PAIRS[s_pair].bg, bar = lcd_mix(bg, fg, 40);
+    char right[32];
     snprintf(right, sizeof(right), "%d/%d", s_pair + 1, PAIR_COUNT);
     lcd_fill(bg);
-    lcd_rect(0, 0, lcd_width(), 24, lcd_mix(bg, fg, 40));
-    lcd_text_font(8, 3, PAIRS[s_pair].name, &font_sans16, fg, lcd_mix(bg, fg, 40));
-    lcd_text_font(lcd_width() - 8 - lcd_text_font_width(right, &font_sans14), 4, right,
-                  &font_sans14, fg, lcd_mix(bg, fg, 40));
+    lcd_rect(0, 0, lcd_width(), 26, bar);
+    lcd_text_font(8, 2, "Atkinson Hyperlegible", &font_atkinson_bold16, fg, bar);
+    lcd_text_font(lcd_width() - 8 - lcd_text_font_width(right, &font_atkinson14), 3, right,
+                  &font_atkinson14, fg, bar);
 
-    static const struct { const char *label; const font_t *f; int scale; } rows[] = {
-        { "5x7 x1: Hello World 0123 - the old font", NULL, 1 },
-        { "5x7 x2: Hello 0123", NULL, 2 },
-        { "Sans 12: Hello World 0123 quick fox", &font_sans12, 0 },
-        { "Bold 12: Hello World 0123 quick fox", &font_sans_bold12, 0 },
-        { "Sans 14: Hello World 0123 fox", &font_sans14, 0 },
-        { "Sans 16: Hello World 0123", &font_sans16, 0 },
-        { "Bold 16: Hello World 0123", &font_sans_bold16, 0 },
-        { "Mono 16: Hello 0123 [ok]", &font_mono16, 0 },
-        { "Sans 24: Hello 0123", &font_sans24, 0 },
+    const struct { const char *label; const font_t *f; } rows[] = {
+        { "12: The quick brown fox jumps over 0123", &font_atkinson12 },
+        { "Bold 12: The quick brown fox jumps 0123", &font_atkinson_bold12 },
+        { "14: The quick brown fox jumps 0123", &font_atkinson14 },
+        { "16: The quick brown fox 0123", &font_atkinson16 },
+        { "Bold 16: Settings  Wi-Fi  OK 0123", &font_atkinson_bold16 },
+        { "24: Hello 23.5 C", &font_atkinson24 },
     };
     int y = 30;
     for (int i = 0; i < (int)(sizeof(rows) / sizeof(rows[0])); i++) {
-        if (rows[i].f) {
-            lcd_text_font(8, y, rows[i].label, rows[i].f, fg, bg);
-            y += lcd_font_height(rows[i].f) + 4;
-        } else {
-            lcd_text(8, y, rows[i].label, rows[i].scale, fg, bg);
-            y += 7 * rows[i].scale + 6;
-        }
+        lcd_text_font(8, y, rows[i].label, rows[i].f, fg, bg);
+        y += lcd_font_height(rows[i].f) + 3;
     }
+    // Bold 24 and Bold 40 on one line, as a heading and a big readout.
+    lcd_text_font(8, y + 14, "Bold 24", &font_atkinson_bold24, fg, bg);
+    lcd_text_font(lcd_width() - 8 - lcd_text_font_width("87%", &font_atkinson_bold40), y, "87%",
+                  &font_atkinson_bold40, fg, bg);
+    const int footer_y = lcd_height() - lcd_font_height(&font_atkinson12) - 1;
+    lcd_text_font(8, footer_y, PAIRS[s_pair].name, &font_atkinson12, lcd_mix(bg, fg, 150), bg);
+    lcd_text_font(lcd_width() - 8 - lcd_text_font_width("Tap: next colours", &font_atkinson12), footer_y,
+                  "Tap: next colours", &font_atkinson12, lcd_mix(bg, fg, 150), bg);
 }
 
 // ---- Themes page: the same widgets in each theme; tap a widget to try it, elsewhere for the next theme ----
@@ -546,9 +546,9 @@ static bool s_toggle = true;
 
 static void list_row(box_t b, const char *label, const char *value, bool line)
 {
-    lcd_text_font(b.x + 8, b.y + 3, label, &font_sans14, T->text, T->bg);
-    lcd_text_font(b.x + b.w - 8 - lcd_text_font_width(value, &font_sans14), b.y + 3, value,
-                  &font_sans14, T->dim, T->bg);
+    lcd_text_font(b.x + 8, b.y + 3, label, &font_atkinson14, T->text, T->bg);
+    lcd_text_font(b.x + b.w - 8 - lcd_text_font_width(value, &font_atkinson14), b.y + 3, value,
+                  &font_atkinson14, T->dim, T->bg);
     if (line) lcd_rect(b.x, b.y + b.h, b.w, 1, T->track);
 }
 
@@ -562,10 +562,10 @@ static void show_themes(void)
     status_bar(title, right);
 
     lcd_round_box(CARD.x, CARD.y, CARD.w, CARD.h, BTN_R, 1, T->track, T->surface, T->bg);
-    lcd_text_font(CARD.x + 12, CARD.y + 6, "Temperature", &font_sans12, T->dim, T->surface);
-    lcd_text_font(CARD.x + 12, CARD.y + 22, "23.5 C", &font_sans24, T->text, T->surface);
-    lcd_text_font(TOGGLE.x - 8 - lcd_text_font_width("Fan", &font_sans14), TOGGLE.y + 4, "Fan",
-                  &font_sans14, T->dim, T->surface);
+    lcd_text_font(CARD.x + 12, CARD.y + 6, "Temperature", &font_atkinson12, T->dim, T->surface);
+    lcd_text_font(CARD.x + 12, CARD.y + 22, "23.5 C", &font_atkinson24, T->text, T->surface);
+    lcd_text_font(TOGGLE.x - 8 - lcd_text_font_width("Fan", &font_atkinson14), TOGGLE.y + 4, "Fan",
+                  &font_atkinson14, T->dim, T->surface);
     draw_toggle(s_toggle);
 
     s_slider_value = false;
@@ -576,7 +576,7 @@ static void show_themes(void)
 
     list_row(ROW1, "Wi-Fi", "Connected", true);
     list_row(ROW2, "Battery", "87%", false);
-    lcd_text_font(16, 222, "Tap: next theme | title: redraw | hold slider: sweep", &font_sans12, T->dim, T->bg);
+    lcd_text_font(16, 222, "Tap: next theme | title: redraw | hold slider: sweep", &font_atkinson12, T->dim, T->bg);
 }
 
 static bool press_button(box_t b, const char *label, int style)

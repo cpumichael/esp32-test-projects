@@ -56,7 +56,7 @@ esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes);
 int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg);
 int lcd_text_width(const char *s, int scale);
 
-// Anti-aliased proportional text (font.h: font_sans12/16/24, font_sans_bold40). Fills the
+// Anti-aliased proportional text (font.h: font_atkinson12/14/16/24, font_atkinson_bold12/16/24/40). Fills the
 // text box (width x lcd_font_height) with bg and blends the glyph edges into it.
 // y is the top of the line. Returns the x after the text.
 int lcd_text_font(int x, int y, const char *s, const font_t *f, uint16_t fg, uint16_t bg);
