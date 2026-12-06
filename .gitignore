@@ -18,6 +18,8 @@
 # Wi-Fi credentials (see secrets.defaults.example) — never commit
 secrets.defaults
 secrets.default
+secrets.defaults.*
+!secrets.defaults.example
 **/managed_components/
 **/dependencies.lock
 **/.cache/

@@ -355,12 +355,13 @@ static void bl_apply(int percent)
 #endif
         return;
     }
-    // Perceived brightness is roughly the square root of light output, so square the
-    // percentage. Keep 1% as the floor so the lowest setting stays visible.
+    // Perceived brightness is non-linear in light output: use a 2.2 gamma curve so the
+    // slider steps look even. Keep one PWM step as the floor so 1% isn't off.
     uint32_t duty = 0;
     if (percent > 0) {
-        duty = BL_FULL * (uint32_t)(percent * percent) / 10000;
-        if (duty < BL_FULL / 100) duty = BL_FULL / 100;
+        const float level = powf(percent / 100.0f, 2.2f);
+        duty = (uint32_t)(level * BL_FULL + 0.5f);
+        if (duty < 1) duty = 1;
     }
     ledc_set_duty(BL_MODE, BL_CHANNEL, duty);
     ledc_update_duty(BL_MODE, BL_CHANNEL);
