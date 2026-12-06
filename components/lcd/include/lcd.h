@@ -79,6 +79,12 @@ void lcd_round_frame(int x, int y, int w, int h, int r, int thick, uint16_t colo
 // Filled box with a border of `thick` pixels (the fill's corners blend into the border).
 void lcd_round_box(int x, int y, int w, int h, int r, int thick, uint16_t border, uint16_t fill, uint16_t bg);
 
+// Overlapping rounded shapes (a knob on a track, a fill inside a border): composited in
+// order over bg in one pass over the box (x, y, w, h), so no shape's corners paint over
+// another. With the framebuffer, the starting pixels are what's already drawn. Up to 8 shapes.
+typedef struct { int x, y, w, h, r; uint16_t color; } lcd_shape_t;
+void lcd_round_layers(int x, int y, int w, int h, uint16_t bg, const lcd_shape_t *shapes, int n);
+
 // Start a black RGB565 framebuffer in PSRAM. Call lcd_flush() to present a drawing update.
 // A failed allocation leaves direct drawing active.
 esp_err_t lcd_enable_framebuffer(void);

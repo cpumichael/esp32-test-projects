@@ -813,14 +813,72 @@ void lcd_round_frame(int x, int y, int w, int h, int r, int thick, uint16_t colo
     if (thick > 0) round_shape(x, y, w, h, r, thick, color, bg);
 }
 
+#define MAX_LAYERS 8
+
+typedef struct { lcd_shape_t s[MAX_LAYERS]; int n; uint16_t bg; } layers_ctx_t;
+
+static void layers_row(uint16_t *dst, int y, int x0, int x1, bool have_pixels, void *arg)
+{
+    const layers_ctx_t *c = arg;
+    static uint16_t row[LCD_W];   // normal byte order while compositing
+    const int n = x1 - x0;
+    for (int i = 0; i < n; i++) row[i] = have_pixels ? swap16(dst[i]) : c->bg;
+
+    for (int k = 0; k < c->n; k++) {
+        const lcd_shape_t *sh = &c->s[k];
+        const int ly = y - sh->y;
+        if (ly < 0 || ly >= sh->h) continue;
+        // Columns [solid_l, solid_r) of this row are fully covered; only the corner columns
+        // outside that span need the coverage test.
+        const bool corner_row = ly < sh->r || ly >= sh->h - sh->r;
+        const int solid_l = sh->x + (corner_row ? sh->r : 0);
+        const int solid_r = sh->x + sh->w - (corner_row ? sh->r : 0);
+        const int from = sh->x > x0 ? sh->x : x0;
+        const int to = sh->x + sh->w < x1 ? sh->x + sh->w : x1;
+        for (int sx = from; sx < to; sx++) {
+            if (sx >= solid_l && sx < solid_r) {
+                const int end = solid_r < to ? solid_r : to;
+                for (; sx < end; sx++) row[sx - x0] = sh->color;
+                sx--;
+                continue;
+            }
+            const float a = round_cover(sx - sh->x, ly, sh->w, sh->h, sh->r);
+            if (a <= 0.0f) continue;
+            const unsigned alpha = (unsigned)(a * 32.0f + 0.5f);
+            row[sx - x0] = alpha >= 32 ? sh->color : blend565(sh->color, row[sx - x0], alpha);
+        }
+    }
+    for (int i = 0; i < n; i++) dst[i] = swap16(row[i]);
+}
+
+void lcd_round_layers(int x, int y, int w, int h, uint16_t bg, const lcd_shape_t *shapes, int n)
+{
+    if (!shapes || n <= 0 || w <= 0 || h <= 0) return;
+    if (n > MAX_LAYERS) n = MAX_LAYERS;
+    layers_ctx_t c = { .n = 0, .bg = bg };
+    for (int i = 0; i < n; i++) {
+        lcd_shape_t sh = shapes[i];
+        if (sh.w <= 0 || sh.h <= 0) continue;
+        const int half = (sh.w < sh.h ? sh.w : sh.h) / 2;
+        if (sh.r < 0) sh.r = 0;
+        if (sh.r > half) sh.r = half;
+        c.s[c.n++] = sh;
+    }
+    draw_rows(x, y, w, h, layers_row, &c);
+}
+
 void lcd_round_box(int x, int y, int w, int h, int r, int thick, uint16_t border, uint16_t fill, uint16_t bg)
 {
     if (thick <= 0) {
         round_shape(x, y, w, h, r, 0, fill, bg);
         return;
     }
-    round_shape(x, y, w, h, r, 0, border, bg);
-    round_shape(x + thick, y + thick, w - 2 * thick, h - 2 * thick, r - thick, 0, fill, border);
+    // One pass, so the fill's corners can't paint over the area outside the border's curve.
+    const lcd_shape_t layers[] = {
+        { x, y, w, h, r, border },
+        { x + thick, y + thick, w - 2 * thick, h - 2 * thick, r - thick, fill },
+    };
+    lcd_round_layers(x, y, w, h, bg, layers, 2);
 }
 
 
@@ -884,6 +942,7 @@ int lcd_font_height(const font_t *f) { return 0; }
 void lcd_round_rect(int x, int y, int w, int h, int r, uint16_t color, uint16_t bg) {}
 void lcd_round_frame(int x, int y, int w, int h, int r, int thick, uint16_t color, uint16_t bg) {}
 void lcd_round_box(int x, int y, int w, int h, int r, int thick, uint16_t border, uint16_t fill, uint16_t bg) {}
+void lcd_round_layers(int x, int y, int w, int h, uint16_t bg, const lcd_shape_t *shapes, int n) {}
 int lcd_gamma_count(void) { return 0; }
 const char *lcd_gamma_name(int curve) { return "?"; }
 int lcd_get_gamma(void) { return 0; }

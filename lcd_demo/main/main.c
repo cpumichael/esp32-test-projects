@@ -142,6 +142,26 @@ static bool benchmark(const char *mode)
         if (!flush_display()) return false;
     }
     log_draw_time("Benchmark 92x36 pill", start, 10);
+
+    start = start_timing();
+    for (int i = 0; i < 10; i++) {
+        lcd_round_box(100, 120, 92, 36, 8, 2, LCD_CYAN, colors[i % n], LCD_BLACK);
+        if (!flush_display()) return false;
+    }
+    log_draw_time("Benchmark 92x36 bordered box", start, 10);
+
+    start = start_timing();
+    for (int i = 0; i < 10; i++) {
+        const int kx = 40 + i * 24;
+        const lcd_shape_t slider[] = {
+            { 24, 196, 272, 8, 4, LCD_GREY },
+            { 24, 196, kx - 24, 8, 4, LCD_CYAN },
+            { kx - 11, 189, 22, 22, 11, LCD_WHITE },
+        };
+        lcd_round_layers(17, 188, 286, 24, LCD_BLACK, slider, 3);
+        if (!flush_display()) return false;
+    }
+    log_draw_time("Benchmark slider strip 286x24", start, 10);
     return true;
 }
 
@@ -359,10 +379,12 @@ static void draw_buttons(int pressed)
 static void draw_toggle(bool on)
 {
     const box_t b = TOGGLE;
-    lcd_round_rect(b.x, b.y, b.w, b.h, b.h / 2, on ? T->accent : T->track, T->surface);
     const int d = b.h - 6;
-    lcd_round_rect(on ? b.x + b.w - d - 3 : b.x + 3, b.y + 3, d, d, d / 2,
-                   on ? T->on_accent : T->dim, on ? T->accent : T->track);
+    const lcd_shape_t layers[] = {
+        { b.x, b.y, b.w, b.h, b.h / 2, on ? T->accent : T->track },
+        { on ? b.x + b.w - d - 3 : b.x + 3, b.y + 3, d, d, d / 2, on ? T->on_accent : T->dim },
+    };
+    lcd_round_layers(b.x, b.y, b.w, b.h, T->surface, layers, 2);
 }
 
 static int slider_knob_x(int percent)
@@ -374,15 +396,15 @@ static bool s_slider_value;   // the current page shows the large brightness rea
 
 static void draw_slider(int percent, int old_percent)
 {
-    if (old_percent >= 0) {
-        // Erase the old knob; the track is redrawn over it below.
-        int ox = slider_knob_x(old_percent);
-        lcd_rect(ox - KNOB_R - 1, SLIDER_Y - KNOB_R - 1, 2 * KNOB_R + 2, 2 * KNOB_R + 2, T->bg);
-    }
-    int kx = slider_knob_x(percent);
-    lcd_round_rect(SLIDER_X - 4, SLIDER_Y - 4, kx - SLIDER_X + 8, 8, 4, T->accent, T->bg);
-    lcd_round_rect(kx, SLIDER_Y - 4, SLIDER_X + SLIDER_W + 4 - kx, 8, 4, T->track, T->bg);
-    lcd_round_rect(kx - KNOB_R, SLIDER_Y - KNOB_R, 2 * KNOB_R, 2 * KNOB_R, KNOB_R, T->text, T->bg);
+    (void)old_percent;   // the whole strip is redrawn in one pass, so nothing needs erasing
+    const int kx = slider_knob_x(percent);
+    const lcd_shape_t layers[] = {
+        { SLIDER_X - 4, SLIDER_Y - 4, SLIDER_W + 8, 8, 4, T->track },
+        { SLIDER_X - 4, SLIDER_Y - 4, kx - SLIDER_X + 8, 8, 4, T->accent },
+        { kx - KNOB_R, SLIDER_Y - KNOB_R, 2 * KNOB_R, 2 * KNOB_R, KNOB_R, T->text },
+    };
+    lcd_round_layers(SLIDER_X - KNOB_R - 1, SLIDER_Y - KNOB_R - 1, SLIDER_W + 2 * KNOB_R + 2, 2 * KNOB_R + 2,
+                     T->bg, layers, 3);
     if (!s_slider_value) return;
 
     // Right-aligned readout; clear only the space to its left so the digits don't flicker.
