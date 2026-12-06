@@ -20,6 +20,8 @@ secrets.defaults
 secrets.default
 secrets.defaults.*
 !secrets.defaults.example
+# Home Assistant entity list (see ha_entities.example.json)
+ha_entities.json
 **/managed_components/
 **/dependencies.lock
 **/.cache/

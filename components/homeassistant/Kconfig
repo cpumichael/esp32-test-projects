@@ -1,0 +1,22 @@
+menu "Home Assistant"
+
+    config HA_URL
+        string "Base URL, e.g. http://homeassistant.local:8123"
+        default ""
+        help
+            Set it in secrets.defaults at the repo root. Leave empty to run without
+            Home Assistant. https:// works with the built-in certificate bundle.
+
+    config HA_TOKEN
+        string "Long-lived access token"
+        default ""
+        help
+            Create it in Home Assistant under your profile, Security tab. Set it in
+            secrets.defaults (git-ignored), never here. It is compiled into the firmware.
+
+    config HA_POLL_MS
+        int "Polling interval for entity states (ms)"
+        default 5000
+        range 1000 600000
+
+endmenu

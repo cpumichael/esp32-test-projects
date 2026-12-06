@@ -2,6 +2,7 @@
 #
 #   set(APP_COMPONENTS board oled)   # shared components from ../components
 #   set(APP_USES_SECRETS ON)         # optional: append ../secrets.defaults (Wi-Fi)
+#   set(APP_USES_HA ON)              # optional: Home Assistant client (adds wifi, homeassistant, secrets)
 #   include(${CMAKE_CURRENT_LIST_DIR}/../cmake/app.cmake)
 #   project(my_app)
 #
@@ -41,6 +42,17 @@ message(STATUS "Board profile: ${BOARD} (target ${BOARD_TARGET})")
 
 if(NOT SDKCONFIG)
     set(SDKCONFIG "${APP_DIR}/sdkconfig.${BOARD}")
+endif()
+
+# APP_USES_HA: Home Assistant client (components/homeassistant, needs Wi-Fi and the
+# HA_URL/HA_TOKEN secrets; entities from ha_entities.json at the repo root).
+if(APP_USES_HA)
+    foreach(_c wifi homeassistant)
+        if(NOT _c IN_LIST APP_COMPONENTS)
+            list(APPEND APP_COMPONENTS ${_c})
+        endif()
+    endforeach()
+    set(APP_USES_SECRETS ON)
 endif()
 
 # Later files override earlier ones: board -> app -> secrets.

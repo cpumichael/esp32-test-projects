@@ -10,6 +10,7 @@
 #include "board.h"
 #include "lcd.h"
 #include "touch.h"
+#include "homeassistant.h"
 #include "web.h"
 #include "wifi.h"
 
@@ -722,10 +723,75 @@ static bool slider_drag(int x)
     return true;
 }
 
+// ---- Home page: Home Assistant entities from ha_entities.json, refreshed by polling.
+#define HOME_ROW_Y  30
+#define HOME_ROW_H  26
+#define HOME_ROWS   7
+
+static void draw_home_row(int i)
+{
+    ha_entity_t e;
+    if (!ha_entity_get(i, &e)) return;
+    const int y = HOME_ROW_Y + i * HOME_ROW_H;
+    lcd_rect(0, y, lcd_width(), HOME_ROW_H - 1, T->bg);
+    lcd_text_font(12, y + 4, e.name, &font_atkinson16, T->text, T->bg);
+    if (ha_type_switchable(e.type)) {
+        // A small pill shows on/off; the value (if any) sits to its left.
+        const int pw = 36, ph = 18, px = lcd_width() - 12 - pw, py = y + 4;
+        const lcd_shape_t pill[] = {
+            { px, py, pw, ph, ph / 2, e.valid && e.on ? T->accent : T->track },
+            { e.valid && e.on ? px + pw - ph + 2 : px + 2, py + 2, ph - 4, ph - 4, (ph - 4) / 2,
+              e.valid && e.on ? LCD_WHITE : T->dim },
+        };
+        lcd_round_layers(px, py, pw, ph, T->bg, pill, 2);
+        if (e.has_value && e.on) {
+            lcd_text_font(px - 8 - lcd_text_font_width(e.text, &font_atkinson14), y + 6, e.text,
+                          &font_atkinson14, T->dim, T->bg);
+        }
+    } else {
+        const uint16_t c = e.type == HA_BINARY_SENSOR && e.on ? T->accent : T->dim;
+        lcd_text_font(lcd_width() - 12 - lcd_text_font_width(e.text, &font_atkinson16), y + 4, e.text,
+                      &font_atkinson16, c, T->bg);
+    }
+    lcd_rect(8, y + HOME_ROW_H - 1, lcd_width() - 16, 1, T->track);
+}
+
+static void draw_home_footer(void)
+{
+    char msg[64];
+    if (!ha_configured()) {
+        snprintf(msg, sizeof(msg), "Set CONFIG_HA_URL and CONFIG_HA_TOKEN in secrets.defaults");
+    } else if (!wifi_is_connected()) {
+        snprintf(msg, sizeof(msg), "Wi-Fi offline");
+    } else {
+        snprintf(msg, sizeof(msg), "Tap a switch or light to toggle | %s", wifi_ip_str());
+    }
+    lcd_rect(0, 222, lcd_width(), 18, T->bg);
+    lcd_text_font(12, 222, msg, &font_atkinson12, T->dim, T->bg);
+}
+
+static void show_home(void)
+{
+    char right[16];
+    snprintf(right, sizeof(right), "%d entities", ha_entity_count());
+    lcd_fill(T->bg);
+    status_bar("Home", right);
+    const int n = ha_entity_count() < HOME_ROWS ? ha_entity_count() : HOME_ROWS;
+    for (int i = 0; i < n; i++) draw_home_row(i);
+    if (n == 0) lcd_text_font(12, 40, "No entities in ha_entities.json", &font_atkinson16, T->dim, T->bg);
+    draw_home_footer();
+}
+
+static int home_row_at(int y)
+{
+    const int i = (y - HOME_ROW_Y) / HOME_ROW_H;
+    return y >= HOME_ROW_Y && i < HOME_ROWS && i < ha_entity_count() ? i : -1;
+}
+
 static bool gallery(void)
 {
-    enum { PAGE_PHOTO, PAGE_RINGS, PAGE_GAMMA, PAGE_WIDGETS, PAGE_FONTS, PAGE_THEMES, PAGE_COUNT };
-    static const char *const names[] = { "Cosmic Cliffs", "RGB rings", "Gamma", "Widgets", "Fonts", "Themes" };
+    enum { PAGE_PHOTO, PAGE_RINGS, PAGE_GAMMA, PAGE_WIDGETS, PAGE_FONTS, PAGE_THEMES, PAGE_HOME, PAGE_COUNT };
+    static const char *const names[] = { "Cosmic Cliffs", "RGB rings", "Gamma", "Widgets", "Fonts", "Themes", "Home" };
     static int page = PAGE_PHOTO;
     int x, y;
     while (true) {
@@ -735,6 +801,7 @@ static bool gallery(void)
         case PAGE_FONTS:   show_fonts(); break;
         case PAGE_GAMMA:   show_gamma(); break;
         case PAGE_THEMES:  show_themes(); break;
+        case PAGE_HOME:    show_home(); break;
         default:
             err = page == PAGE_PHOTO ? show_photo() : show_gradients();
             if (err == ESP_OK) {
@@ -752,8 +819,20 @@ static bool gallery(void)
         ESP_LOGI(TAG, "Gallery: %s", names[page]);
 
         bool redraw = false;
+        uint32_t home_gen = ha_generation();
+        bool home_wifi = wifi_is_connected();
         while (!redraw) {
-            while (!touch_read(&x, &y, NULL, NULL)) delay_ms(POLL_MS);
+            while (!touch_read(&x, &y, NULL, NULL)) {
+                delay_ms(POLL_MS);
+                // The Home page follows polled states and the Wi-Fi state without a touch.
+                if (page == PAGE_HOME && (ha_generation() != home_gen || wifi_is_connected() != home_wifi)) {
+                    home_gen = ha_generation();
+                    home_wifi = wifi_is_connected();
+                    for (int i = 0; i < ha_entity_count() && i < HOME_ROWS; i++) draw_home_row(i);
+                    draw_home_footer();
+                    if (!flush_display()) return false;
+                }
+            }
             const int start_x = x, start_y = y;
             if (page == PAGE_WIDGETS || page == PAGE_THEMES) {
                 static const box_t boxes[] = { BTN_DRAW, BTN_OK, BTN_CANCEL };
@@ -796,6 +875,15 @@ static bool gallery(void)
                 } else if (page == PAGE_FONTS) {
                     s_pair = (s_pair + 1) % PAIR_COUNT;
                     redraw = true;
+                } else if (page == PAGE_HOME) {
+                    const int i = home_row_at(start_y);
+                    ha_entity_t e;
+                    if (i >= 0 && ha_entity_get(i, &e) && ha_type_switchable(e.type)) {
+                        esp_err_t herr = ha_toggle(i);   // blocking, up to the HTTP timeout
+                        if (herr != ESP_OK) ESP_LOGW(TAG, "Toggle %s: %s", e.id, esp_err_to_name(herr));
+                        draw_home_row(i);
+                        if (!flush_display()) return false;
+                    }
                 } else if (page == PAGE_THEMES) {
                     bool ok = true;
                     if (start_y < 26) {
@@ -942,6 +1030,7 @@ void app_main(void)
     // Non-blocking: the demo runs the same without Wi-Fi. Screenshots need the framebuffer.
     wifi_start();
     web_start();
+    if (ha_init() == ESP_OK) ha_start_polling();
 
     if (lcd_init() != ESP_OK) {
         // No built-in LCD on this board (or init failed): fast-blink the LEDs.

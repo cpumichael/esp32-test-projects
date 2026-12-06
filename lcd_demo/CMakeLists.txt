@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 set(APP_COMPONENTS board font lcd touch wifi)
 set(APP_USES_SECRETS ON)
+set(APP_USES_HA ON)
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/app.cmake)
 project(lcd_demo)
