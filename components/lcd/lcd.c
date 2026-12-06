@@ -9,6 +9,8 @@ static const char *TAG = "lcd";
 #if CONFIG_BOARD_LCD_ILI9341
 
 #include "driver/gpio.h"
+#include "driver/ledc.h"
+#include <math.h>
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_ili9341.h"
@@ -27,6 +29,7 @@ static const char *TAG = "lcd";
 #define DRAW_TIMEOUT_MS 100
 // At 80 MHz, 512 pixels cost about the same as opening another small SPI window.
 #define MERGE_OVERDRAW_PIXELS 512
+#define DRAW_BAND_PIXELS 2048    // band size for row-rendered shapes (bitmaps, AA text, rounded rects)
 
 #define ILI9341_CASET  0x2A
 #define ILI9341_RASET  0x2B
@@ -230,6 +233,107 @@ esp_err_t lcd_enable_framebuffer(void)
 
 uint32_t lcd_window_count(void) { return s_window_count; }
 
+#if CONFIG_BOARD_LCD_ILI9341_ALT_INIT
+// Power and VCOM settings from TFT_eSPI's ILI9341_2_DRIVER sequence (see TFT_eSPI issue 1172),
+// as used by Freenove for the FNK0104B, with Espressif's gamma curve.
+// MADCTL, COLMOD, SLPOUT and DISPON are sent by the esp_lcd driver itself.
+static const ili9341_lcd_init_cmd_t s_alt_init[] = {
+    { 0xCF, (uint8_t[]){ 0x00, 0xC1, 0x30 }, 3, 0 },               // power control B
+    { 0xED, (uint8_t[]){ 0x64, 0x03, 0x12, 0x81 }, 4, 0 },         // power-on sequence
+    { 0xE8, (uint8_t[]){ 0x85, 0x00, 0x78 }, 3, 0 },               // driver timing A
+    { 0xCB, (uint8_t[]){ 0x39, 0x2C, 0x00, 0x34, 0x02 }, 5, 0 },   // power control A
+    { 0xF7, (uint8_t[]){ 0x20 }, 1, 0 },                           // pump ratio
+    { 0xEA, (uint8_t[]){ 0x00, 0x00 }, 2, 0 },                     // driver timing B
+    { 0xC0, (uint8_t[]){ 0x10 }, 1, 0 },                           // power control 1 (GVDD)
+    { 0xC1, (uint8_t[]){ 0x00 }, 1, 0 },                           // power control 2
+    { 0xC5, (uint8_t[]){ 0x30, 0x30 }, 2, 0 },                     // VCOM control 1
+    { 0xC7, (uint8_t[]){ 0xB7 }, 1, 0 },                           // VCOM control 2
+    { 0xB1, (uint8_t[]){ 0x00, 0x1A }, 2, 0 },                     // frame rate
+    { 0xB6, (uint8_t[]){ 0x08, 0x82, 0x27 }, 3, 0 },               // display function
+    { 0xF2, (uint8_t[]){ 0x00 }, 1, 0 },                           // 3-gamma off
+    { 0x26, (uint8_t[]){ 0x01 }, 1, 0 },                           // gamma curve 1
+    // Gamma: Espressif's default curve. Freenove's (0F 2A 28 08 0E 08 54 A9 43 0A 0F 00 00 00 00 /
+    // 00 15 17 07 11 06 2B 56 3C 05 10 0F 3F 3F 0F) made photos look washed out; the
+    // power/VCOM settings above are what remove the shadows on black.
+    { 0xE0, (uint8_t[]){ 0x1F, 0x36, 0x36, 0x3A, 0x0C, 0x05, 0x4F, 0x87,
+                         0x3C, 0x08, 0x11, 0x35, 0x19, 0x13, 0x00 }, 15, 0 },  // positive gamma
+    { 0xE1, (uint8_t[]){ 0x00, 0x09, 0x09, 0x05, 0x13, 0x0A, 0x30, 0x78,
+                         0x43, 0x07, 0x0E, 0x0A, 0x26, 0x2C, 0x1F }, 15, 0 },  // negative gamma
+};
+#define LCD_ALT_INIT 1
+static const ili9341_vendor_config_t s_alt_vendor = {
+    .init_cmds = s_alt_init,
+    .init_cmds_size = sizeof(s_alt_init) / sizeof(s_alt_init[0]),
+};
+#else
+#define LCD_ALT_INIT 0
+#endif
+
+// Backlight PWM. 20 kHz is above hearing; 10-bit duty, where 1024 means fully on.
+#define BL_MODE     LEDC_LOW_SPEED_MODE
+#define BL_TIMER    LEDC_TIMER_3
+#define BL_CHANNEL  LEDC_CHANNEL_7
+#define BL_HZ       20000
+#define BL_BITS     LEDC_TIMER_10_BIT
+#define BL_FULL     (1u << 10)
+
+static bool s_bl_pwm;            // LEDC set up (else plain GPIO on/off)
+static bool s_bl_on;
+static int s_brightness = 100;   // percent, kept while the backlight is off
+
+static void bl_init(void)
+{
+    if (BOARD_LCD_BL_GPIO < 0) return;
+    const ledc_timer_config_t timer = {
+        .speed_mode = BL_MODE,
+        .duty_resolution = BL_BITS,
+        .timer_num = BL_TIMER,
+        .freq_hz = BL_HZ,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    const ledc_channel_config_t channel = {
+        .gpio_num = BOARD_LCD_BL_GPIO,
+        .speed_mode = BL_MODE,
+        .channel = BL_CHANNEL,
+        .timer_sel = BL_TIMER,
+        .duty = 0,
+#if !CONFIG_BOARD_LCD_BL_ACTIVE_HIGH
+        .flags.output_invert = 1,
+#endif
+    };
+    esp_err_t err = ledc_timer_config(&timer);
+    if (err == ESP_OK) err = ledc_channel_config(&channel);
+    if (err == ESP_OK) {
+        s_bl_pwm = true;
+        return;
+    }
+    ESP_LOGW(TAG, "Backlight PWM unavailable (%s); using on/off", esp_err_to_name(err));
+    gpio_reset_pin(BOARD_LCD_BL_GPIO);
+    gpio_set_direction(BOARD_LCD_BL_GPIO, GPIO_MODE_OUTPUT);
+}
+
+static void bl_apply(int percent)
+{
+    if (BOARD_LCD_BL_GPIO < 0) return;
+    if (!s_bl_pwm) {
+#if CONFIG_BOARD_LCD_BL_ACTIVE_HIGH
+        gpio_set_level(BOARD_LCD_BL_GPIO, percent > 0);
+#else
+        gpio_set_level(BOARD_LCD_BL_GPIO, percent <= 0);
+#endif
+        return;
+    }
+    // Perceived brightness is roughly the square root of light output, so square the
+    // percentage. Keep 1% as the floor so the lowest setting stays visible.
+    uint32_t duty = 0;
+    if (percent > 0) {
+        duty = BL_FULL * (uint32_t)(percent * percent) / 10000;
+        if (duty < BL_FULL / 100) duty = BL_FULL / 100;
+    }
+    ledc_set_duty(BL_MODE, BL_CHANNEL, duty);
+    ledc_update_duty(BL_MODE, BL_CHANNEL);
+}
+
 esp_err_t lcd_init(void)
 {
     const spi_bus_config_t bus = {
@@ -277,6 +381,9 @@ esp_err_t lcd_init(void)
         .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
 #endif
         .bits_per_pixel = 16,
+#if CONFIG_BOARD_LCD_ILI9341_ALT_INIT
+        .vendor_config = (void *)&s_alt_vendor,
+#endif
     };
     err = esp_lcd_new_panel_ili9341(s_io, &panel_cfg, &s_panel);
     if (err == ESP_OK) err = esp_lcd_panel_reset(s_panel);
@@ -300,13 +407,11 @@ esp_err_t lcd_init(void)
     err = esp_lcd_panel_disp_on_off(s_panel, true);
     if (err != ESP_OK) return err;
 
-    if (BOARD_LCD_BL_GPIO >= 0) {
-        gpio_reset_pin(BOARD_LCD_BL_GPIO);
-        gpio_set_direction(BOARD_LCD_BL_GPIO, GPIO_MODE_OUTPUT);
-    }
+    bl_init();
     lcd_backlight(true);
 
-    ESP_LOGI(TAG, "ILI9341 %dx%d ready, SPI %d MHz", LCD_W, LCD_H, BOARD_LCD_SPI_HZ / 1000000);
+    ESP_LOGI(TAG, "ILI9341 %dx%d ready, SPI %d MHz, %s init", LCD_W, LCD_H, BOARD_LCD_SPI_HZ / 1000000,
+             LCD_ALT_INIT ? "alternative (Freenove)" : "default");
     return ESP_OK;
 }
 
@@ -315,14 +420,20 @@ int lcd_height(void) { return LCD_H; }
 
 void lcd_backlight(bool on)
 {
-    if (BOARD_LCD_BL_GPIO >= 0) {
-#if CONFIG_BOARD_LCD_BL_ACTIVE_HIGH
-        gpio_set_level(BOARD_LCD_BL_GPIO, on);
-#else
-        gpio_set_level(BOARD_LCD_BL_GPIO, !on);
-#endif
-    }
+    s_bl_on = on;
+    bl_apply(on ? s_brightness : 0);
 }
+
+void lcd_set_brightness(int percent)
+{
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    s_brightness = percent;
+    s_bl_on = percent > 0;
+    bl_apply(percent);
+}
+
+int lcd_get_brightness(void) { return s_bl_on ? s_brightness : 0; }
 
 void lcd_rect(int x, int y, int w, int h, uint16_t color)
 {
@@ -473,6 +584,277 @@ int lcd_text_width(const char *s, int scale)
     return width > INT_MAX ? INT_MAX : (int)width;
 }
 
+
+// ---- Row-based drawing: shared by bitmaps, anti-aliased text and rounded rects ----
+
+// Write the pixels of screen row `y` for columns [x0, x1) to dst (panel byte order).
+// With the framebuffer, dst already holds the current pixels (have_pixels) and the
+// function may leave pixels alone or blend with them. Direct drawing has no current
+// pixels, so the function must write every pixel.
+typedef void (*row_fn_t)(uint16_t *dst, int y, int x0, int x1, bool have_pixels, void *ctx);
+
+static void draw_rows(int x, int y, int w, int h, row_fn_t fn, void *ctx)
+{
+    const int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    const int x1 = x + w > LCD_W ? LCD_W : x + w, y1 = y + h > LCD_H ? LCD_H : y + h;
+    if (x0 >= x1 || y0 >= y1 || s_draw_error != ESP_OK) return;
+    const int width = x1 - x0;
+    if (s_frame) {
+        if (!mark_dirty((lcd_region_t){ x0, y0, x1, y1 })) return;
+        for (int row = y0; row < y1; row++) {
+            fn(&s_frame[row * LCD_W + x0], row, x0, x1, true, ctx);
+        }
+        return;
+    }
+    // Small bands (about 2k pixels) so rendering the next band overlaps the DMA of the last.
+    int max_rows = DRAW_BAND_PIXELS / width;
+    if (max_rows < 1) max_rows = 1;
+    if (!begin(x0, y0, width, y1 - y0)) return;
+    // Alternate buffers so rendering the next band overlaps the DMA of the last one.
+    for (int row = y0; row < y1; row += max_rows) {
+        const int rows = y1 - row < max_rows ? y1 - row : max_rows;
+        uint16_t *buf = next_buf();
+        if (!buf) return;
+        for (int i = 0; i < rows; i++) {
+            fn(&buf[i * width], row + i, x0, x1, false, ctx);
+        }
+        if (!send(rows * width)) return;
+    }
+}
+
+// Blend two RGB565 colours (normal order); alpha 0..32 (32 = all fg).
+static inline uint16_t blend565(uint16_t fg, uint16_t bg, unsigned alpha)
+{
+    uint32_t f = (fg | ((uint32_t)fg << 16)) & 0x07E0F81F;
+    uint32_t b = (bg | ((uint32_t)bg << 16)) & 0x07E0F81F;
+    uint32_t r = ((((f - b) * alpha) >> 5) + b) & 0x07E0F81F;
+    return (uint16_t)(r | (r >> 16));
+}
+
+typedef struct { const uint16_t *pixels; int x, y, w; } bitmap_ctx_t;
+
+static void bitmap_row(uint16_t *dst, int y, int x0, int x1, bool have_pixels, void *arg)
+{
+    const bitmap_ctx_t *c = arg;
+    const uint16_t *src = &c->pixels[(y - c->y) * c->w + (x0 - c->x)];
+    for (int i = 0; i < x1 - x0; i++) dst[i] = swap16(src[i]);
+}
+
+void lcd_bitmap(int x, int y, int w, int h, const uint16_t *pixels)
+{
+    if (!pixels || w <= 0 || h <= 0) return;
+    bitmap_ctx_t c = { pixels, x, y, w };
+    draw_rows(x, y, w, h, bitmap_row, &c);
+}
+
+typedef struct { const uint8_t *bits; int x, y, stride; uint16_t fg, bg; bool transparent; } bitmap1_ctx_t;
+
+static void bitmap1_row(uint16_t *dst, int y, int x0, int x1, bool have_pixels, void *arg)
+{
+    const bitmap1_ctx_t *c = arg;
+    const uint8_t *row = &c->bits[(y - c->y) * c->stride];
+    for (int sx = x0; sx < x1; sx++) {
+        int bx = sx - c->x;
+        if (row[bx >> 3] & (0x80 >> (bx & 7))) {
+            dst[sx - x0] = c->fg;
+        } else if (!c->transparent || !have_pixels) {
+            dst[sx - x0] = c->bg;
+        }
+    }
+}
+
+void lcd_bitmap1(int x, int y, int w, int h, const uint8_t *bits, uint16_t fg, int bg)
+{
+    if (!bits || w <= 0 || h <= 0) return;
+    bitmap1_ctx_t c = {
+        .bits = bits, .x = x, .y = y, .stride = (w + 7) / 8,
+        .fg = swap16(fg), .bg = swap16(bg < 0 ? LCD_BLACK : (uint16_t)bg), .transparent = bg < 0,
+    };
+    draw_rows(x, y, w, h, bitmap1_row, &c);
+}
+
+typedef struct { const char *s; const font_t *f; int x, y; uint16_t pal[16]; } text_ctx_t;
+
+static void text_row(uint16_t *dst, int y, int x0, int x1, bool have_pixels, void *arg)
+{
+    const text_ctx_t *c = arg;
+    const int line_y = y - c->y;
+    const int n = x1 - x0;
+    for (int i = 0; i < n; i++) dst[i] = c->pal[0];
+    int pen = c->x;
+    for (const char *p = c->s; *p && pen < x1; p++) {
+        const font_glyph_t *g = font_glyph(c->f, *p);
+        const int gx = pen + g->x_ofs;
+        const int r = line_y - g->y_ofs;
+        pen += g->advance;
+        if (r < 0 || r >= g->h || gx >= x1 || gx + g->w <= x0) continue;
+        const int from = gx < x0 ? x0 - gx : 0;
+        const int to = gx + g->w > x1 ? x1 - gx : g->w;
+        const uint8_t *bits = c->f->bitmap + g->offset;
+        int index = r * g->w + from;
+        for (int px = from; px < to; px++, index++) {
+            const unsigned a = (bits[index >> 1] >> ((index & 1) ? 0 : 4)) & 0x0F;
+            if (a) dst[gx + px - x0] = c->pal[a];
+        }
+    }
+}
+
+int lcd_text_font_width(const char *s, const font_t *f)
+{
+    int width = 0;
+    for (; *s; s++) width += font_glyph(f, *s)->advance;
+    return width;
+}
+
+int lcd_font_height(const font_t *f) { return f->height; }
+
+int lcd_text_font(int x, int y, const char *s, const font_t *f, uint16_t fg, uint16_t bg)
+{
+    const int width = lcd_text_font_width(s, f);
+    if (width > 0) {
+        text_ctx_t c = { .s = s, .f = f, .x = x, .y = y };
+        for (int a = 0; a < 16; a++) {
+            c.pal[a] = swap16(blend565(fg, bg, (unsigned)(a * 32 + 7) / 15));
+        }
+        draw_rows(x, y, width, f->height, text_row, &c);
+    }
+    return x + width;
+}
+
+typedef struct { int x, y, w, h, r, t; uint16_t color, bg; } round_ctx_t;
+
+// Coverage (0..1) of pixel (lx, ly) by a w x h rounded rect with corner radius r.
+static float round_cover(int lx, int ly, int w, int h, int r)
+{
+    if (lx < 0 || ly < 0 || lx >= w || ly >= h) return 0.0f;
+    if (r <= 0 || (lx >= r && lx < w - r) || (ly >= r && ly < h - r)) return 1.0f;
+    const float cx = lx + 0.5f, cy = ly + 0.5f;
+    const float qx = cx < r ? r - cx : cx - (w - r);
+    const float qy = cy < r ? r - cy : cy - (h - r);
+    // Only pixels within half a pixel of the curve need the square root.
+    const float d2 = qx * qx + qy * qy;
+    const float inner = r - 0.5f, outer = r + 0.5f;
+    if (d2 <= inner * inner) return 1.0f;
+    if (d2 >= outer * outer) return 0.0f;
+    return outer - sqrtf(d2);
+}
+
+// Write one pixel of a rounded shape with coverage a (0..1).
+static inline void round_pixel(uint16_t *p, float a, const round_ctx_t *c, bool have_pixels)
+{
+    const unsigned alpha = (unsigned)(a * 32.0f + 0.5f);
+    if (alpha >= 32) {
+        *p = swap16(c->color);
+    } else if (have_pixels) {
+        if (alpha) *p = swap16(blend565(c->color, swap16(*p), alpha));
+    } else {
+        *p = swap16(alpha ? blend565(c->color, c->bg, alpha) : c->bg);
+    }
+}
+
+static void round_row(uint16_t *dst, int y, int x0, int x1, bool have_pixels, void *arg)
+{
+    const round_ctx_t *c = arg;
+    const int ly = y - c->y;
+    const uint16_t color = swap16(c->color), bg = swap16(c->bg);
+    const bool corner_row = ly < c->r || ly >= c->h - c->r;
+    // Fast path: a filled rect's middle rows are one solid span.
+    if (c->t == 0 && !corner_row) {
+        for (int i = 0; i < x1 - x0; i++) dst[i] = color;
+        return;
+    }
+    // Columns [e, w - e) never touch a corner or a side: solid for a fill; for an outline,
+    // border on the top and bottom rows and empty in between. Only the edges need coverage.
+    const int e = c->t > c->r ? c->t : c->r;
+    const int ir = c->r - c->t > 0 ? c->r - c->t : 0;
+    const bool mid_solid = c->t == 0 || ly < c->t || ly >= c->h - c->t;
+    for (int sx = x0; sx < x1; sx++) {
+        const int lx = sx - c->x;
+        uint16_t *p = &dst[sx - x0];
+        if (lx >= e && lx < c->w - e) {
+            const int end = c->x + c->w - e < x1 ? c->x + c->w - e : x1;
+            if (mid_solid) {
+                for (; sx < end; sx++) dst[sx - x0] = color;
+            } else if (!have_pixels) {
+                for (; sx < end; sx++) dst[sx - x0] = bg;
+            } else {
+                sx = end;
+            }
+            sx--;
+            continue;
+        }
+        float a = round_cover(lx, ly, c->w, c->h, c->r);
+        if (c->t > 0 && a > 0.0f) {
+            a -= round_cover(lx - c->t, ly - c->t, c->w - 2 * c->t, c->h - 2 * c->t, ir);
+            if (a < 0.0f) a = 0.0f;
+        }
+        round_pixel(p, a, c, have_pixels);
+    }
+}
+
+static void round_shape(int x, int y, int w, int h, int r, int t, uint16_t color, uint16_t bg)
+{
+    if (w <= 0 || h <= 0) return;
+    const int half = (w < h ? w : h) / 2;
+    if (r < 0) r = 0;
+    if (r > half) r = half;
+    if (t > half) t = half;
+    round_ctx_t c = { x, y, w, h, r, t, color, bg };
+    draw_rows(x, y, w, h, round_row, &c);
+}
+
+void lcd_round_rect(int x, int y, int w, int h, int r, uint16_t color, uint16_t bg)
+{
+    round_shape(x, y, w, h, r, 0, color, bg);
+}
+
+void lcd_round_frame(int x, int y, int w, int h, int r, int thick, uint16_t color, uint16_t bg)
+{
+    if (thick > 0) round_shape(x, y, w, h, r, thick, color, bg);
+}
+
+void lcd_round_box(int x, int y, int w, int h, int r, int thick, uint16_t border, uint16_t fill, uint16_t bg)
+{
+    if (thick <= 0) {
+        round_shape(x, y, w, h, r, 0, fill, bg);
+        return;
+    }
+    round_shape(x, y, w, h, r, 0, border, bg);
+    round_shape(x + thick, y + thick, w - 2 * thick, h - 2 * thick, r - thick, 0, fill, border);
+}
+
+
+// ---- Gamma curves (positive E0 / negative E1 tables), switchable at runtime ----
+
+static const struct { const char *name; uint8_t pos[15], neg[15]; } s_gammas[] = {
+    { "Espressif",
+      { 0x1F, 0x36, 0x36, 0x3A, 0x0C, 0x05, 0x4F, 0x87, 0x3C, 0x08, 0x11, 0x35, 0x19, 0x13, 0x00 },
+      { 0x00, 0x09, 0x09, 0x05, 0x13, 0x0A, 0x30, 0x78, 0x43, 0x07, 0x0E, 0x0A, 0x26, 0x2C, 0x1F } },
+    { "Freenove",
+      { 0x0F, 0x2A, 0x28, 0x08, 0x0E, 0x08, 0x54, 0xA9, 0x43, 0x0A, 0x0F, 0x00, 0x00, 0x00, 0x00 },
+      { 0x00, 0x15, 0x17, 0x07, 0x11, 0x06, 0x2B, 0x56, 0x3C, 0x05, 0x10, 0x0F, 0x3F, 0x3F, 0x0F } },
+    { "Adafruit",
+      { 0x0F, 0x31, 0x2B, 0x0C, 0x0E, 0x08, 0x4E, 0xF1, 0x37, 0x07, 0x10, 0x03, 0x0E, 0x09, 0x00 },
+      { 0x00, 0x0E, 0x14, 0x03, 0x11, 0x07, 0x31, 0xC1, 0x48, 0x08, 0x0F, 0x0C, 0x31, 0x36, 0x0F } },
+};
+static int s_gamma;   // the init sequence loads curve 0 (Espressif)
+
+int lcd_gamma_count(void) { return sizeof(s_gammas) / sizeof(s_gammas[0]); }
+const char *lcd_gamma_name(int curve) { return curve >= 0 && curve < lcd_gamma_count() ? s_gammas[curve].name : "?"; }
+int lcd_get_gamma(void) { return s_gamma; }
+
+esp_err_t lcd_set_gamma(int curve)
+{
+    if (!s_panel) return ESP_ERR_INVALID_STATE;
+    if (curve < 0 || curve >= lcd_gamma_count()) return ESP_ERR_INVALID_ARG;
+    esp_err_t err = lcd_flush();
+    if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(s_io, 0x26, (uint8_t[]){ 0x01 }, 1);
+    if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(s_io, 0xE0, s_gammas[curve].pos, 15);
+    if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(s_io, 0xE1, s_gammas[curve].neg, 15);
+    if (err == ESP_OK) s_gamma = curve;
+    return err;
+}
+
 #else  // no built-in LCD on this board
 
 esp_err_t lcd_init(void)
@@ -492,5 +874,19 @@ int lcd_text_width(const char *s, int scale) { return 0; }
 esp_err_t lcd_enable_framebuffer(void) { return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t lcd_flush(void) { return ESP_ERR_NOT_SUPPORTED; }
 uint32_t lcd_window_count(void) { return 0; }
+void lcd_set_brightness(int percent) {}
+int lcd_get_brightness(void) { return 0; }
+void lcd_bitmap(int x, int y, int w, int h, const uint16_t *pixels) {}
+void lcd_bitmap1(int x, int y, int w, int h, const uint8_t *bits, uint16_t fg, int bg) {}
+int lcd_text_font(int x, int y, const char *s, const font_t *f, uint16_t fg, uint16_t bg) { return x; }
+int lcd_text_font_width(const char *s, const font_t *f) { return 0; }
+int lcd_font_height(const font_t *f) { return 0; }
+void lcd_round_rect(int x, int y, int w, int h, int r, uint16_t color, uint16_t bg) {}
+void lcd_round_frame(int x, int y, int w, int h, int r, int thick, uint16_t color, uint16_t bg) {}
+void lcd_round_box(int x, int y, int w, int h, int r, int thick, uint16_t border, uint16_t fill, uint16_t bg) {}
+int lcd_gamma_count(void) { return 0; }
+const char *lcd_gamma_name(int curve) { return "?"; }
+int lcd_get_gamma(void) { return 0; }
+esp_err_t lcd_set_gamma(int curve) { return ESP_ERR_NOT_SUPPORTED; }
 
 #endif

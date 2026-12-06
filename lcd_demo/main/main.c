@@ -121,6 +121,27 @@ static bool benchmark(const char *mode)
         if (!flush_display()) return false;
     }
     log_draw_time("Benchmark moving sprite", start, samples);
+
+    start = start_timing();
+    for (int i = 0; i < 10; i++) {
+        lcd_text_font(4, 20, "The quick brown fox jumps", &font_sans16, LCD_WHITE, LCD_BLACK);
+        if (!flush_display()) return false;
+    }
+    log_draw_time("Benchmark sans16 25 chars", start, 10);
+
+    start = start_timing();
+    for (int i = 0; i < 10; i++) {
+        lcd_text_font(40, 60, "100%", &font_sans_bold40, LCD_YELLOW, LCD_BLACK);
+        if (!flush_display()) return false;
+    }
+    log_draw_time("Benchmark bold40 4 chars", start, 10);
+
+    start = start_timing();
+    for (int i = 0; i < 10; i++) {
+        lcd_round_rect(100, 120, 92, 36, 18, colors[i % n], LCD_BLACK);
+        if (!flush_display()) return false;
+    }
+    log_draw_time("Benchmark 92x36 pill", start, 10);
     return true;
 }
 
@@ -208,29 +229,467 @@ static esp_err_t show_gradients(void)
     return err;
 }
 
+
+// ---- Themes: colour sets shared by the Widgets, Fonts and Themes pages ----
+
+typedef struct {
+    const char *name;
+    uint16_t bg;         // page background
+    uint16_t surface;    // status bar, cards, neutral buttons
+    uint16_t text;
+    uint16_t dim;        // secondary text
+    uint16_t accent;     // primary buttons, slider fill, toggles
+    uint16_t on_accent;  // text on accent
+    uint16_t track;      // slider track, separators, borders
+} theme_t;
+
+static const theme_t THEMES[] = {
+    { "Midnight",  LCD_RGB(14, 18, 30),  LCD_RGB(32, 40, 64),    LCD_WHITE,              LCD_RGB(150, 156, 170),
+                   LCD_RGB(0, 170, 255), LCD_WHITE,              LCD_RGB(60, 66, 84) },
+    { "Light",     LCD_RGB(236, 239, 244), LCD_RGB(255, 255, 255), LCD_RGB(20, 24, 32),  LCD_RGB(96, 104, 118),
+                   LCD_RGB(0, 110, 220), LCD_WHITE,              LCD_RGB(196, 202, 212) },
+    { "Graphite",  LCD_RGB(22, 22, 22),  LCD_RGB(46, 46, 46),    LCD_RGB(235, 235, 235), LCD_RGB(150, 150, 150),
+                   LCD_RGB(255, 140, 0), LCD_BLACK,              LCD_RGB(80, 80, 80) },
+    { "Ocean",     LCD_RGB(0, 43, 54),   LCD_RGB(7, 54, 66),     LCD_RGB(238, 232, 213), LCD_RGB(147, 161, 161),
+                   LCD_RGB(42, 161, 152), LCD_WHITE,             LCD_RGB(88, 110, 117) },
+    { "Rose",      LCD_RGB(30, 20, 28),  LCD_RGB(58, 38, 54),    LCD_RGB(250, 235, 245), LCD_RGB(184, 152, 172),
+                   LCD_RGB(255, 90, 140), LCD_WHITE,             LCD_RGB(92, 62, 82) },
+    { "Terminal",  LCD_BLACK,            LCD_RGB(0, 36, 12),     LCD_RGB(60, 255, 120),  LCD_RGB(0, 160, 70),
+                   LCD_RGB(0, 220, 90),  LCD_BLACK,              LCD_RGB(0, 72, 30) },
+    { "Amber",     LCD_BLACK,            LCD_RGB(44, 28, 0),     LCD_RGB(255, 176, 0),   LCD_RGB(176, 112, 0),
+                   LCD_RGB(255, 176, 0), LCD_BLACK,              LCD_RGB(84, 54, 0) },
+    { "Contrast",  LCD_BLACK,            LCD_RGB(32, 32, 32),    LCD_WHITE,              LCD_RGB(210, 210, 210),
+                   LCD_RGB(255, 214, 0), LCD_BLACK,              LCD_RGB(110, 110, 110) },
+};
+#define THEME_COUNT ((int)(sizeof(THEMES) / sizeof(THEMES[0])))
+static int s_theme;
+#define T (&THEMES[s_theme])
+
+#define BTN_R       8        // corner radius for buttons and cards
+#define PRESS_MIX   80       // pressed shade: fill mixed this much (of 255) toward the text colour
+
+#define SLIDER_X    28
+#define SLIDER_W    264
+#define SLIDER_Y    100      // track centre
+#define SLIDER_MIN  1        // brightness percent at the left end
+#define KNOB_R      11
+#define VALUE_RIGHT 304      // right edge of the brightness readout
+#define VALUE_Y     28
+
+typedef struct { int x, y, w, h; } box_t;
+static const box_t BTN_DRAW   = { 16, 124, 92, 36 };
+static const box_t BTN_OK     = { 116, 124, 88, 36 };
+static const box_t BTN_CANCEL = { 212, 124, 92, 36 };
+static const box_t TOGGLE     = { 252, 46, 48, 26 };
+
+static const char *const ICON_SUN[16] = {
+    "................", ".......##.......", "..#....##....#..", "...#........#...",
+    "......####......", ".....######.....", "....########....", ".##.########.##.",
+    ".##.########.##.", "....########....", ".....######.....", "......####......",
+    "...#........#...", "..#....##....#..", ".......##.......", "................",
+};
+static const char *const ICON_BATTERY[16] = {
+    "................", "................", "................", "................",
+    ".############...", ".#..........#...", ".#.########.##..", ".#.########.##..",
+    ".#.########.##..", ".#.########.##..", ".#..........#...", ".############...",
+    "................", "................", "................", "................",
+};
+static const char *const ICON_GEAR[16] = {
+    "................", "......####......", "..##..####..##..", "..############..",
+    "...##########...", "..####....####..", "#####......#####", "####........####",
+    "####........####", "#####......#####", "..####....####..", "...##########...",
+    "..############..", "..##..####..##..", "......####......", "................",
+};
+
+static void draw_icon(int x, int y, const char *const rows[16], uint16_t fg, uint16_t bg)
+{
+    uint8_t bits[32] = {0};
+    for (int r = 0; r < 16; r++) {
+        for (int c = 0; c < 16; c++) {
+            if (rows[r][c] == '#') bits[r * 2 + c / 8] |= 0x80 >> (c % 8);
+        }
+    }
+    lcd_bitmap1(x, y, 16, 16, bits, fg, bg);
+}
+
+static bool in_box(box_t b, int x, int y)
+{
+    return x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h;
+}
+
+static void label_in_box(box_t b, const char *s, const font_t *f, uint16_t fg, uint16_t bg)
+{
+    lcd_text_font(b.x + (b.w - lcd_text_font_width(s, f)) / 2,
+                  b.y + (b.h - lcd_font_height(f)) / 2, s, f, fg, bg);
+}
+
+static void status_bar(const char *title, const char *right)
+{
+    lcd_rect(0, 0, lcd_width(), 26, T->surface);
+    lcd_text_font(8, 4, title, &font_sans16, T->text, T->surface);
+    if (right) {
+        lcd_text_font(lcd_width() - 8 - lcd_text_font_width(right, &font_sans14), 5, right,
+                      &font_sans14, T->dim, T->surface);
+    }
+}
+
+// Button styles. Pressed: the whole button turns a shade toward the text colour.
+enum { BTN_PRIMARY, BTN_SECONDARY, BTN_NEUTRAL };
+
+static void draw_button(box_t b, const char *label, int style, bool pressed)
+{
+    uint16_t fill, border, text;
+    switch (style) {
+    case BTN_PRIMARY:   fill = T->accent;  border = fill;      text = T->on_accent; break;
+    case BTN_SECONDARY: fill = T->bg;      border = T->accent; text = T->accent;    break;
+    default:            fill = T->surface; border = T->track;  text = T->text;      break;
+    }
+    if (pressed) fill = lcd_mix(fill, T->text, PRESS_MIX);
+    lcd_round_box(b.x, b.y, b.w, b.h, BTN_R, border == fill ? 0 : 2, border, fill, T->bg);
+    label_in_box(b, label, &font_sans16, text, fill);
+}
+
+static void draw_buttons(int pressed)
+{
+    draw_button(BTN_DRAW, "Draw", BTN_PRIMARY, pressed == 0);
+    draw_button(BTN_OK, "OK", BTN_SECONDARY, pressed == 1);
+    draw_button(BTN_CANCEL, "Cancel", BTN_NEUTRAL, pressed == 2);
+}
+
+static void draw_toggle(bool on)
+{
+    const box_t b = TOGGLE;
+    lcd_round_rect(b.x, b.y, b.w, b.h, b.h / 2, on ? T->accent : T->track, T->surface);
+    const int d = b.h - 6;
+    lcd_round_rect(on ? b.x + b.w - d - 3 : b.x + 3, b.y + 3, d, d, d / 2,
+                   on ? T->on_accent : T->dim, on ? T->accent : T->track);
+}
+
+static int slider_knob_x(int percent)
+{
+    return SLIDER_X + (percent - SLIDER_MIN) * SLIDER_W / (100 - SLIDER_MIN);
+}
+
+static bool s_slider_value;   // the current page shows the large brightness readout
+
+static void draw_slider(int percent, int old_percent)
+{
+    if (old_percent >= 0) {
+        // Erase the old knob; the track is redrawn over it below.
+        int ox = slider_knob_x(old_percent);
+        lcd_rect(ox - KNOB_R - 1, SLIDER_Y - KNOB_R - 1, 2 * KNOB_R + 2, 2 * KNOB_R + 2, T->bg);
+    }
+    int kx = slider_knob_x(percent);
+    lcd_round_rect(SLIDER_X - 4, SLIDER_Y - 4, kx - SLIDER_X + 8, 8, 4, T->accent, T->bg);
+    lcd_round_rect(kx, SLIDER_Y - 4, SLIDER_X + SLIDER_W + 4 - kx, 8, 4, T->track, T->bg);
+    lcd_round_rect(kx - KNOB_R, SLIDER_Y - KNOB_R, 2 * KNOB_R, 2 * KNOB_R, KNOB_R, T->text, T->bg);
+    if (!s_slider_value) return;
+
+    // Right-aligned readout; clear only the space to its left so the digits don't flicker.
+    char value[8];
+    snprintf(value, sizeof(value), "%d%%", percent);
+    int w = lcd_text_font_width(value, &font_sans_bold40);
+    const int box_left = VALUE_RIGHT - lcd_text_font_width("100%", &font_sans_bold40) - 4;
+    lcd_rect(box_left, VALUE_Y, VALUE_RIGHT - w - box_left, lcd_font_height(&font_sans_bold40), T->bg);
+    lcd_text_font(VALUE_RIGHT - w, VALUE_Y, value, &font_sans_bold40, T->text, T->bg);
+}
+
+static int slider_percent(void)
+{
+    return lcd_get_brightness() < SLIDER_MIN ? SLIDER_MIN : lcd_get_brightness();
+}
+
+static void show_widgets(void)
+{
+    lcd_fill(T->bg);
+    status_bar("Widgets", NULL);
+    draw_icon(lcd_width() - 64, 5, ICON_SUN, LCD_YELLOW, T->surface);
+    draw_icon(lcd_width() - 44, 5, ICON_BATTERY, LCD_GREEN, T->surface);
+    draw_icon(lcd_width() - 24, 5, ICON_GEAR, T->dim, T->surface);
+
+    lcd_text_font(16, 44, "Brightness", &font_sans16, T->dim, T->bg);
+    s_slider_value = true;
+    draw_slider(slider_percent(), -1);
+    draw_buttons(-1);
+
+    lcd_text_font(16, 168, "Sans 24 Abc", &font_sans24, T->text, T->bg);
+    static uint16_t thumb[64 * 40];
+    for (int y = 0; y < 40; y++) {
+        for (int x = 0; x < 64; x++) {
+            thumb[y * 64 + x] = LCD_RGB(x * 4, y * 6, 255 - x * 4);
+        }
+    }
+    lcd_round_frame(238, 164, 68, 44, 4, 2, T->dim, T->bg);
+    lcd_bitmap(240, 166, 64, 40, thumb);
+    lcd_text_font(16, 202, "Sans 14: The quick brown fox jumps", &font_sans14, T->dim, T->bg);
+    lcd_text_font(16, 222, "Swipe for Fonts and Themes | Draw: canvas", &font_sans12, T->dim, T->bg);
+}
+
+// ---- Gamma test page: ramps, shadow/highlight steps and dither patches; tap for the next curve ----
+
+static void hline_bitmap(int y, int h, uint16_t (*color_at)(int x))
+{
+    static uint16_t row[320];
+    for (int x = 0; x < lcd_width(); x++) row[x] = color_at(x);
+    for (int i = 0; i < h; i++) lcd_bitmap(0, y + i, lcd_width(), 1, row);
+}
+
+static uint16_t ramp_grey(int x)  { int v = x * 255 / 319; return LCD_RGB(v, v, v); }
+static uint16_t ramp_red(int x)   { return LCD_RGB(x * 255 / 319, 0, 0); }
+static uint16_t ramp_green(int x) { return LCD_RGB(0, x * 255 / 319, 0); }
+static uint16_t ramp_blue(int x)  { return LCD_RGB(0, 0, x * 255 / 319); }
+
+static void show_gamma(void)
+{
+    lcd_fill(LCD_BLACK);
+    char title[48];
+    snprintf(title, sizeof(title), "Gamma: %s  (tap: next curve)", lcd_gamma_name(lcd_get_gamma()));
+    lcd_text_font(6, 2, title, &font_sans14, LCD_WHITE, LCD_BLACK);
+
+    // 16 grey steps, then smooth ramps: grey, red, green, blue.
+    for (int i = 0; i < 16; i++) {
+        int v = i * 17;
+        lcd_rect(i * 20, 22, 20, 26, LCD_RGB(v, v, v));
+    }
+    hline_bitmap(50, 16, ramp_grey);
+    hline_bitmap(68, 10, ramp_red);
+    hline_bitmap(80, 10, ramp_green);
+    hline_bitmap(92, 10, ramp_blue);
+
+    // Shadows 0..120 and highlights 135..255 in steps of 8 (one RGB565 red/blue step).
+    // You should be able to tell the first few shadow steps and the last few highlights apart.
+    for (int i = 0; i < 16; i++) {
+        int v = i * 8;
+        lcd_rect(i * 20, 106, 20, 26, LCD_RGB(v, v, v));
+        v = 135 + i * 8;
+        lcd_rect(i * 20, 134, 20, 26, LCD_RGB(v, v, v));
+    }
+
+    // Gamma match: top half alternates black and white rows (50% light), bottom half is a
+    // solid grey. Squint: the patch whose halves look the same gives the display gamma.
+    static const struct { int grey; const char *label; } patches[] = {
+        { 128, "1.0" }, { 150, "1.3" }, { 170, "1.7" }, { 186, "2.2" }, { 200, "2.8" }, { 215, "4.1" },
+    };
+    static uint16_t dither[52 * 28];
+    for (int y = 0; y < 28; y++) {
+        for (int x = 0; x < 52; x++) dither[y * 52 + x] = (y & 1) ? LCD_WHITE : LCD_BLACK;
+    }
+    for (int i = 0; i < 6; i++) {
+        int x = 2 + i * 53;
+        lcd_bitmap(x, 164, 52, 28, dither);
+        int g = patches[i].grey;
+        lcd_rect(x, 192, 52, 28, LCD_RGB(g, g, g));
+        lcd_text_font(x + (52 - lcd_text_font_width(patches[i].label, &font_sans12)) / 2, 223,
+                      patches[i].label, &font_sans12, LCD_WHITE, LCD_BLACK);
+    }
+}
+
+// ---- Fonts page: every font in one colour pair; tap for the next pair ----
+
+static const struct { const char *name; uint16_t fg, bg; } PAIRS[] = {
+    { "White on black",   LCD_WHITE,              LCD_BLACK },
+    { "Black on white",   LCD_BLACK,              LCD_WHITE },
+    { "White on navy",    LCD_WHITE,              LCD_RGB(14, 18, 30) },
+    { "Grey on charcoal", LCD_RGB(200, 200, 200), LCD_RGB(40, 40, 40) },
+    { "Cream on teal",    LCD_RGB(238, 232, 213), LCD_RGB(0, 43, 54) },
+    { "Yellow on black",  LCD_RGB(255, 214, 0),   LCD_BLACK },
+    { "Green on black",   LCD_RGB(60, 255, 120),  LCD_BLACK },
+    { "Amber on black",   LCD_RGB(255, 176, 0),   LCD_BLACK },
+    { "Black on yellow",  LCD_BLACK,              LCD_RGB(255, 214, 0) },
+    { "White on blue",    LCD_WHITE,              LCD_RGB(0, 90, 200) },
+    { "White on red",     LCD_WHITE,              LCD_RGB(200, 30, 40) },
+    { "Navy on grey",     LCD_RGB(14, 18, 60),    LCD_RGB(196, 202, 212) },
+};
+#define PAIR_COUNT ((int)(sizeof(PAIRS) / sizeof(PAIRS[0])))
+static int s_pair;
+
+static void show_fonts(void)
+{
+    const uint16_t fg = PAIRS[s_pair].fg, bg = PAIRS[s_pair].bg;
+    char right[24];
+    snprintf(right, sizeof(right), "%d/%d", s_pair + 1, PAIR_COUNT);
+    lcd_fill(bg);
+    lcd_rect(0, 0, lcd_width(), 24, lcd_mix(bg, fg, 40));
+    lcd_text_font(8, 3, PAIRS[s_pair].name, &font_sans16, fg, lcd_mix(bg, fg, 40));
+    lcd_text_font(lcd_width() - 8 - lcd_text_font_width(right, &font_sans14), 4, right,
+                  &font_sans14, fg, lcd_mix(bg, fg, 40));
+
+    static const struct { const char *label; const font_t *f; int scale; } rows[] = {
+        { "5x7 x1: Hello World 0123 - the old font", NULL, 1 },
+        { "5x7 x2: Hello 0123", NULL, 2 },
+        { "Sans 12: Hello World 0123 quick fox", &font_sans12, 0 },
+        { "Bold 12: Hello World 0123 quick fox", &font_sans_bold12, 0 },
+        { "Sans 14: Hello World 0123 fox", &font_sans14, 0 },
+        { "Sans 16: Hello World 0123", &font_sans16, 0 },
+        { "Bold 16: Hello World 0123", &font_sans_bold16, 0 },
+        { "Mono 16: Hello 0123 [ok]", &font_mono16, 0 },
+        { "Sans 24: Hello 0123", &font_sans24, 0 },
+    };
+    int y = 30;
+    for (int i = 0; i < (int)(sizeof(rows) / sizeof(rows[0])); i++) {
+        if (rows[i].f) {
+            lcd_text_font(8, y, rows[i].label, rows[i].f, fg, bg);
+            y += lcd_font_height(rows[i].f) + 4;
+        } else {
+            lcd_text(8, y, rows[i].label, rows[i].scale, fg, bg);
+            y += 7 * rows[i].scale + 6;
+        }
+    }
+}
+
+// ---- Themes page: the same widgets in each theme; tap a widget to try it, elsewhere for the next theme ----
+
+static const box_t CARD = { 8, 32, 304, 54 };
+static const box_t ROW1 = { 8, 168, 304, 22 };
+static const box_t ROW2 = { 8, 192, 304, 22 };
+static bool s_toggle = true;
+
+static void list_row(box_t b, const char *label, const char *value, bool line)
+{
+    lcd_text_font(b.x + 8, b.y + 3, label, &font_sans14, T->text, T->bg);
+    lcd_text_font(b.x + b.w - 8 - lcd_text_font_width(value, &font_sans14), b.y + 3, value,
+                  &font_sans14, T->dim, T->bg);
+    if (line) lcd_rect(b.x, b.y + b.h, b.w, 1, T->track);
+}
+
+static void show_themes(void)
+{
+    char right[24];
+    snprintf(right, sizeof(right), "%d/%d", s_theme + 1, THEME_COUNT);
+    char title[32];
+    snprintf(title, sizeof(title), "Theme: %s", T->name);
+    lcd_fill(T->bg);
+    status_bar(title, right);
+
+    lcd_round_box(CARD.x, CARD.y, CARD.w, CARD.h, BTN_R, 1, T->track, T->surface, T->bg);
+    lcd_text_font(CARD.x + 12, CARD.y + 6, "Temperature", &font_sans12, T->dim, T->surface);
+    lcd_text_font(CARD.x + 12, CARD.y + 22, "23.5 C", &font_sans24, T->text, T->surface);
+    lcd_text_font(TOGGLE.x - 8 - lcd_text_font_width("Fan", &font_sans14), TOGGLE.y + 4, "Fan",
+                  &font_sans14, T->dim, T->surface);
+    draw_toggle(s_toggle);
+
+    s_slider_value = false;
+    draw_slider(slider_percent(), -1);
+    draw_button(BTN_DRAW, "Start", BTN_PRIMARY, false);
+    draw_button(BTN_OK, "Edit", BTN_SECONDARY, false);
+    draw_button(BTN_CANCEL, "Cancel", BTN_NEUTRAL, false);
+
+    list_row(ROW1, "Wi-Fi", "Connected", true);
+    list_row(ROW2, "Battery", "87%", false);
+    lcd_text_font(16, 222, "Tap: next theme | title: redraw | hold slider: sweep", &font_sans12, T->dim, T->bg);
+}
+
+static bool press_button(box_t b, const char *label, int style)
+{
+    draw_button(b, label, style, true);
+    if (!flush_display()) return false;
+    delay_ms(150);
+    draw_button(b, label, style, false);
+    return flush_display();
+}
+
+// Visual check: sweep the knob 1 -> 100 -> 1 three times without touching the backlight.
+static bool slider_sweep(void)
+{
+    ESP_LOGI(TAG, "Slider sweep");
+    int shown = slider_percent();
+    for (int pass = 0; pass < 6; pass++) {
+        for (int i = 0; i < 99; i++) {
+            int percent = pass % 2 ? 100 - i : SLIDER_MIN + i;
+            if (percent == shown) continue;
+            draw_slider(percent, shown);
+            if (!flush_display()) return false;
+            shown = percent;
+            delay_ms(10);
+        }
+    }
+    draw_slider(slider_percent(), shown);
+    ESP_LOGI(TAG, "Slider sweep done");
+    return flush_display();
+}
+
+#define LONG_PRESS_MS 800
+
+// Drag the slider while the finger stays down. Holding still for LONG_PRESS_MS runs the sweep.
+static bool slider_drag(int x)
+{
+    int shown = lcd_get_brightness();
+    const int start_x = x;
+    const int64_t start_us = esp_timer_get_time();
+    bool moved = false;
+    int y;
+    do {
+        if (!moved && abs(x - start_x) > TAP_SLOP_PX) moved = true;
+        if (!moved) {
+            if (esp_timer_get_time() - start_us >= LONG_PRESS_MS * 1000) {
+                while (touch_read(&x, &y, NULL, NULL)) delay_ms(POLL_MS);
+                return slider_sweep();
+            }
+            delay_ms(POLL_MS);
+            continue;
+        }
+        int percent = SLIDER_MIN + (x - SLIDER_X) * (100 - SLIDER_MIN) / SLIDER_W;
+        if (percent < SLIDER_MIN) percent = SLIDER_MIN;
+        if (percent > 100) percent = 100;
+        if (percent != shown) {
+            lcd_set_brightness(percent);
+            draw_slider(percent, shown < SLIDER_MIN ? SLIDER_MIN : shown);
+            if (!flush_display()) return false;
+            shown = percent;
+        }
+        delay_ms(POLL_MS);
+    } while (touch_read(&x, &y, NULL, NULL));
+    if (!moved) {
+        // A short tap jumps the knob to the finger.
+        int percent = SLIDER_MIN + (start_x - SLIDER_X) * (100 - SLIDER_MIN) / SLIDER_W;
+        if (percent < SLIDER_MIN) percent = SLIDER_MIN;
+        if (percent > 100) percent = 100;
+        lcd_set_brightness(percent);
+        draw_slider(percent, shown < SLIDER_MIN ? SLIDER_MIN : shown);
+        if (!flush_display()) return false;
+        shown = percent;
+    }
+    ESP_LOGI(TAG, "Brightness %d%%", shown);
+    return true;
+}
+
 static bool gallery(void)
 {
-    bool photo = true;
+    enum { PAGE_PHOTO, PAGE_RINGS, PAGE_GAMMA, PAGE_WIDGETS, PAGE_FONTS, PAGE_THEMES, PAGE_COUNT };
+    static const char *const names[] = { "Cosmic Cliffs", "RGB rings", "Gamma", "Widgets", "Fonts", "Themes" };
+    static int page = PAGE_PHOTO;
     int x, y;
     while (true) {
-        esp_err_t err = photo ? show_photo() : show_gradients();
-        if (err == ESP_OK) {
-            center_text(lcd_height() - 11,
-                        photo ? "Cosmic Cliffs | Swipe left | Tap to draw"
-                              : "RGB rings | Swipe right | Tap to draw",
-                        1, LCD_WHITE, LCD_BLACK);
-            if (!flush_display()) return false;
-            ESP_LOGI(TAG, "Gallery: %s", photo ? "Cosmic Cliffs" : "RGB rings");
-        } else {
-            ESP_LOGW(TAG, "Could not show gallery page: %s", esp_err_to_name(err));
-            lcd_fill(LCD_BLACK);
-            center_text(110, "Tap to draw", 2, LCD_WHITE, LCD_BLACK);
-            if (!flush_display()) return false;
+        esp_err_t err = ESP_OK;
+        switch (page) {
+        case PAGE_WIDGETS: show_widgets(); break;
+        case PAGE_FONTS:   show_fonts(); break;
+        case PAGE_GAMMA:   show_gamma(); break;
+        case PAGE_THEMES:  show_themes(); break;
+        default:
+            err = page == PAGE_PHOTO ? show_photo() : show_gradients();
+            if (err == ESP_OK) {
+                center_text(lcd_height() - 11,
+                            page == PAGE_PHOTO ? "Cosmic Cliffs | Swipe left | Tap to draw"
+                                               : "RGB rings | Swipe left/right | Tap to draw",
+                            1, LCD_WHITE, LCD_BLACK);
+            } else {
+                ESP_LOGW(TAG, "Could not show gallery page: %s", esp_err_to_name(err));
+                lcd_fill(LCD_BLACK);
+                center_text(110, "Tap to draw | Swipe for more", 2, LCD_WHITE, LCD_BLACK);
+            }
         }
+        if (!flush_display()) return false;
+        ESP_LOGI(TAG, "Gallery: %s", names[page]);
 
-        while (true) {
+        bool redraw = false;
+        while (!redraw) {
             while (!touch_read(&x, &y, NULL, NULL)) delay_ms(POLL_MS);
             const int start_x = x, start_y = y;
+            if ((page == PAGE_WIDGETS || page == PAGE_THEMES) && y >= SLIDER_Y - 16 && y <= SLIDER_Y + 16) {
+                if (!slider_drag(x)) return false;
+                continue;
+            }
             int dx = 0, dy = 0, max_motion = 0;
             do {
                 dx = x - start_x;
@@ -240,11 +699,46 @@ static bool gallery(void)
                 delay_ms(POLL_MS);
             } while (touch_read(&x, &y, NULL, NULL));
 
-            if (max_motion <= TAP_SLOP_PX) return true;
-            if (err == ESP_OK && abs(dx) >= SWIPE_MIN_PX && abs(dx) >= 2 * abs(dy) &&
-                ((photo && dx < 0) || (!photo && dx > 0))) {
-                photo = !photo;
-                break;
+            if (max_motion <= TAP_SLOP_PX) {
+                if (page == PAGE_WIDGETS) {
+                    if (in_box(BTN_DRAW, start_x, start_y)) return true;
+                    if (in_box(BTN_OK, start_x, start_y) && !press_button(BTN_OK, "OK", BTN_SECONDARY)) return false;
+                    if (in_box(BTN_CANCEL, start_x, start_y) && !press_button(BTN_CANCEL, "Cancel", BTN_NEUTRAL)) return false;
+                } else if (page == PAGE_GAMMA) {
+                    esp_err_t gerr = lcd_set_gamma((lcd_get_gamma() + 1) % lcd_gamma_count());
+                    ESP_LOGI(TAG, "Gamma: %s (%s)", lcd_gamma_name(lcd_get_gamma()), esp_err_to_name(gerr));
+                    redraw = true;
+                } else if (page == PAGE_FONTS) {
+                    s_pair = (s_pair + 1) % PAIR_COUNT;
+                    redraw = true;
+                } else if (page == PAGE_THEMES) {
+                    bool ok = true;
+                    if (start_y < 26) {
+                        redraw = true;   // the title redraws the page in the same theme
+                    } else if (in_box(BTN_DRAW, start_x, start_y)) ok = press_button(BTN_DRAW, "Start", BTN_PRIMARY);
+                    else if (in_box(BTN_OK, start_x, start_y)) ok = press_button(BTN_OK, "Edit", BTN_SECONDARY);
+                    else if (in_box(BTN_CANCEL, start_x, start_y)) ok = press_button(BTN_CANCEL, "Cancel", BTN_NEUTRAL);
+                    else if (in_box((box_t){ TOGGLE.x - 40, TOGGLE.y - 10, TOGGLE.w + 50, TOGGLE.h + 20 }, start_x, start_y)) {
+                        s_toggle = !s_toggle;
+                        draw_toggle(s_toggle);
+                        ok = flush_display();
+                    } else {
+                        s_theme = (s_theme + 1) % THEME_COUNT;
+                        ESP_LOGI(TAG, "Theme: %s", T->name);
+                        redraw = true;
+                    }
+                    if (!ok) return false;
+                } else {
+                    return true;
+                }
+                continue;
+            }
+            if (abs(dx) >= SWIPE_MIN_PX && abs(dx) >= 2 * abs(dy)) {
+                int next = page + (dx < 0 ? 1 : -1);
+                if (next >= 0 && next < PAGE_COUNT) {
+                    page = next;
+                    redraw = true;
+                }
             }
         }
     }

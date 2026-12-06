@@ -90,3 +90,16 @@ Measured on the FNK0104B at 80 MHz LCD SPI, including DMA completion after each 
 The sprite moves 6 pixels per sample. Its erase and redraw are composited before the panel transfer. The panel still scans independently of SPI updates, so tearing is possible.
 
 At the board profile's 40 MHz setting, the diagonal stroke took 2.639 ms direct and 1.829 ms with the framebuffer. The moving sprite took 0.718 ms direct and 0.510 ms with the framebuffer.
+
+## Widget primitives (40 MHz, direct drawing, after the Freenove init change)
+
+| Workload | Time |
+|---|---:|
+| `lcd_text_font` Sans 16, 25 chars | 2.12 ms |
+| `lcd_text_font` Bold 40, "100%" | 2.85 ms |
+| `lcd_round_rect` 92×36 pill (r = 18) | 2.39 ms |
+
+The first version of the pill took 4.1 ms, against about 1.3 ms to send its pixels. Three changes brought it down:
+- `round_row` fills the span between the corners directly and computes coverage only for the edge pixels.
+- `round_cover` compares squared distances, so `sqrtf` runs only for pixels within half a pixel of the curve.
+- `draw_rows` renders in bands of about 2,048 pixels (`DRAW_BAND_PIXELS`), so drawing one band overlaps with the DMA transfer of the previous one.

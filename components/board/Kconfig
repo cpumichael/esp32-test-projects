@@ -122,6 +122,13 @@ menu "Board"
         config BOARD_LCD_INVERT
             bool "Invert panel colours"
             default n
+        config BOARD_LCD_ILI9341_ALT_INIT
+            bool "Use the alternative ILI9341 init sequence (TFT_eSPI ILI9341_2, Freenove CYD panels)"
+            default n
+            help
+                Power, VCOM and gamma settings from TFT_eSPI's ILI9341_2_DRIVER, which Freenove
+                uses for the FNK0104B. With Espressif's default sequence that panel shows
+                shadows next to bright shapes on pure black.
     endif
 
     config BOARD_TOUCH_FT6336

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "font.h"
 
 // Built-in ILI9341 colour LCD (boards with CONFIG_BOARD_LCD_ILI9341), landscape 320x240.
 // Drawing streams through two DMA buffers by default. Call the drawing API from one task.
@@ -20,6 +21,15 @@
 #define LCD_MAGENTA LCD_RGB(255, 0, 255)
 #define LCD_GREY    LCD_RGB(128, 128, 128)
 
+// Mix two RGB565 colours: amount 0 = all a, 255 = all b. Handy for pressed/hover shades.
+static inline uint16_t lcd_mix(uint16_t a, uint16_t b, int amount)
+{
+    uint32_t x = (a | ((uint32_t)a << 16)) & 0x07E0F81F;
+    uint32_t y = (b | ((uint32_t)b << 16)) & 0x07E0F81F;
+    uint32_t r = ((((y - x) * (uint32_t)((amount * 32 + 127) / 255)) >> 5) + x) & 0x07E0F81F;
+    return (uint16_t)(r | (r >> 16));
+}
+
 // Set up the SPI bus and panel and turn the backlight on.
 // ESP_ERR_NOT_SUPPORTED if the board profile has no built-in LCD.
 esp_err_t lcd_init(void);
@@ -27,7 +37,12 @@ esp_err_t lcd_init(void);
 int lcd_width(void);    // 320
 int lcd_height(void);   // 240
 
+// Backlight: PWM on boards with a backlight pin. Brightness 0..100 follows a perceptual
+// curve; lcd_backlight(false/true) turns it off and back to the last brightness.
 void lcd_backlight(bool on);
+void lcd_set_brightness(int percent);
+int lcd_get_brightness(void);
+
 void lcd_fill(uint16_t color);
 void lcd_rect(int x, int y, int w, int h, uint16_t color);                 // filled, clipped
 void lcd_frame(int x, int y, int w, int h, int thick, uint16_t color);     // outline
@@ -41,12 +56,41 @@ esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes);
 int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg);
 int lcd_text_width(const char *s, int scale);
 
+// Anti-aliased proportional text (font.h: font_sans12/16/24, font_sans_bold40). Fills the
+// text box (width x lcd_font_height) with bg and blends the glyph edges into it.
+// y is the top of the line. Returns the x after the text.
+int lcd_text_font(int x, int y, const char *s, const font_t *f, uint16_t fg, uint16_t bg);
+int lcd_text_font_width(const char *s, const font_t *f);
+int lcd_font_height(const font_t *f);
+
+// RGB565 image in normal C order (same as LCD_RGB values), row-major, clipped to the screen.
+void lcd_bitmap(int x, int y, int w, int h, const uint16_t *pixels);
+// 1-bit image, MSB first, each row padded to whole bytes. Set bits draw fg, clear bits bg.
+// bg < 0 leaves clear bits untouched with the framebuffer, and draws black without it.
+void lcd_bitmap1(int x, int y, int w, int h, const uint8_t *bits, uint16_t fg, int bg);
+
+// Rounded rectangles with anti-aliased corners; r is clamped to half the shorter side
+// (r = h / 2 makes a pill). Without the framebuffer, pixels outside the corners are
+// painted bg and the edges blend into bg. With it, they blend into what's already drawn.
+void lcd_round_rect(int x, int y, int w, int h, int r, uint16_t color, uint16_t bg);
+// Outline only. Without the framebuffer the inside is painted bg as well; use lcd_round_box
+// for an outline around a different fill.
+void lcd_round_frame(int x, int y, int w, int h, int r, int thick, uint16_t color, uint16_t bg);
+// Filled box with a border of `thick` pixels (the fill's corners blend into the border).
+void lcd_round_box(int x, int y, int w, int h, int r, int thick, uint16_t border, uint16_t fill, uint16_t bg);
+
 // Start a black RGB565 framebuffer in PSRAM. Call lcd_flush() to present a drawing update.
 // A failed allocation leaves direct drawing active.
 esp_err_t lcd_enable_framebuffer(void);
 
 // Present changed framebuffer regions, wait for DMA, and return any latched transfer error.
 esp_err_t lcd_flush(void);
+
+// Panel gamma curves: 0 Espressif (loaded at init), 1 Freenove, 2 Adafruit.
+int lcd_gamma_count(void);
+const char *lcd_gamma_name(int curve);
+int lcd_get_gamma(void);
+esp_err_t lcd_set_gamma(int curve);
 
 // Number of display windows opened since initialization (for benchmarking).
 uint32_t lcd_window_count(void);

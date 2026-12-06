@@ -32,6 +32,9 @@ CONFIG_BOARD_LCD_BL_ACTIVE_HIGH=y
 CONFIG_BOARD_LCD_SPI_HZ=40000000
 CONFIG_BOARD_LCD_BGR=y
 CONFIG_BOARD_LCD_INVERT=y
+# Freenove's TFT_eSPI setup (FNK0104AB_2.8_240x320_ILI9341.h) uses ILI9341_2_DRIVER. Espressif's
+# default init leaves shadows next to bright shapes on pure black.
+CONFIG_BOARD_LCD_ILI9341_ALT_INIT=y
 # Built-in FT6336U capacitive touch on the I2C bus above.
 CONFIG_BOARD_TOUCH_FT6336=y
 CONFIG_BOARD_TOUCH_INT_GPIO=17
