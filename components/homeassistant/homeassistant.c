@@ -1,7 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
@@ -9,13 +8,16 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "ha_core.h"
 #include "homeassistant.h"
 #include "wifi.h"
 
+// HTTP, locking, polling and the state cache. Parsing and request building live in
+// ha_core.c, which tools/test_ha.sh tests on the host.
+
 static const char *TAG = "ha";
 
-#define MAX_ENTITIES  24
-#define RESPONSE_MAX  8192     // a state with attributes; lights and climate run 1-3 KB
+#define RESPONSE_MAX    8192     // a state with attributes; lights and climate run 1-3 KB
 #define HTTP_TIMEOUT_MS 5000
 
 // The entity list is embedded by CMakeLists.txt (EMBED_TXTFILES, NUL-terminated).
@@ -25,67 +27,21 @@ extern const char entities_json[] asm("_binary_ha_entities_example_json_start");
 extern const char entities_json[] asm("_binary_ha_entities_json_start");
 #endif
 
-static ha_entity_t s_entities[MAX_ENTITIES];
+static ha_entity_t s_entities[HA_MAX_ENTITIES];
 static int s_count;
 static SemaphoreHandle_t s_lock;     // guards s_entities' cached state and s_generation
 static SemaphoreHandle_t s_http;     // one request at a time (poll task vs. UI sets)
 static uint32_t s_generation;
 static char *s_auth;                 // "Bearer <token>"; never logged
 
-static const struct {
-    const char *name;
-    ha_type_t type;
-    const char *get;          // default `get`
-    const char *service;      // default set service ("" = none)
-    const char *field;        // default set field
-} TYPES[] = {
-    { "sensor",        HA_SENSOR,        "state",                       "",                       "" },
-    { "binary_sensor", HA_BINARY_SENSOR, "state",                       "",                       "" },
-    { "switch",        HA_SWITCH,        "state",                       "",                       "" },
-    { "light",         HA_LIGHT,         "state",                       "light.turn_on",          "brightness_pct" },
-    { "number",        HA_NUMBER,        "state",                       "number.set_value",       "value" },
-    { "cover",         HA_COVER,         "attributes.current_position", "cover.set_cover_position", "position" },
-    { "climate",       HA_CLIMATE,       "attributes.current_temperature", "climate.set_temperature", "temperature" },
-};
-#define TYPE_COUNT (sizeof(TYPES) / sizeof(TYPES[0]))
-
-const char *ha_type_name(ha_type_t type)
-{
-    for (size_t i = 0; i < TYPE_COUNT; i++) {
-        if (TYPES[i].type == type) return TYPES[i].name;
-    }
-    return "?";
-}
-
-bool ha_type_switchable(ha_type_t type)
-{
-    return type == HA_SWITCH || type == HA_LIGHT || type == HA_COVER || type == HA_CLIMATE;
-}
-
-bool ha_entity_settable(const ha_entity_t *e)
-{
-    return e->set_service[0] != '\0';
-}
-
 bool ha_configured(void)
 {
     return CONFIG_HA_URL[0] != '\0' && CONFIG_HA_TOKEN[0] != '\0';
 }
 
-static void copy_str(char *dst, size_t size, const cJSON *item, const char *fallback)
+static void core_log(const char *msg)
 {
-    const char *s = cJSON_IsString(item) ? item->valuestring : fallback;
-    snprintf(dst, size, "%s", s ? s : "");
-}
-
-// The domain is the entity_id's prefix: "light.kitchen" -> "light".
-static void entity_domain(const char *id, char *out, size_t size)
-{
-    const char *dot = strchr(id, '.');
-    size_t n = dot ? (size_t)(dot - id) : strlen(id);
-    if (n >= size) n = size - 1;
-    memcpy(out, id, n);
-    out[n] = '\0';
+    ESP_LOGW(TAG, "%s", msg);
 }
 
 esp_err_t ha_init(void)
@@ -94,48 +50,15 @@ esp_err_t ha_init(void)
     if (!s_http) s_http = xSemaphoreCreateMutex();
     if (!s_lock || !s_http) return ESP_ERR_NO_MEM;
 
-    cJSON *root = cJSON_Parse(entities_json);
-    if (!root) {
-        ESP_LOGE(TAG, "Entity list is not valid JSON (near: %.20s)", cJSON_GetErrorPtr() ? cJSON_GetErrorPtr() : "?");
-        return ESP_ERR_INVALID_ARG;
+    ha_core_set_log(core_log);
+    const int n = ha_core_parse_entities(entities_json, s_entities, HA_MAX_ENTITIES);
+    if (n < 0) return ESP_ERR_INVALID_ARG;
+    s_count = n;
+    for (int i = 0; i < s_count; i++) {
+        const ha_entity_t *e = &s_entities[i];
+        ESP_LOGI(TAG, "Entity %d: %s (%s), get %s%s%s", i, e->id, ha_type_name(e->type), e->get,
+                 ha_entity_settable(e) ? ", set " : "", ha_entity_settable(e) ? e->set_service : "");
     }
-    const cJSON *list = cJSON_GetObjectItem(root, "entities");
-    s_count = 0;
-    const cJSON *item;
-    cJSON_ArrayForEach(item, list) {
-        if (s_count == MAX_ENTITIES) {
-            ESP_LOGW(TAG, "More than %d entities; ignoring the rest", MAX_ENTITIES);
-            break;
-        }
-        const cJSON *id = cJSON_GetObjectItem(item, "id");
-        const cJSON *type = cJSON_GetObjectItem(item, "type");
-        if (!cJSON_IsString(id) || !cJSON_IsString(type)) {
-            ESP_LOGW(TAG, "Entity %d needs \"id\" and \"type\"; skipped", s_count);
-            continue;
-        }
-        size_t t = 0;
-        while (t < TYPE_COUNT && strcmp(TYPES[t].name, type->valuestring) != 0) t++;
-        if (t == TYPE_COUNT) {
-            ESP_LOGW(TAG, "%s: unknown type \"%s\"; skipped", id->valuestring, type->valuestring);
-            continue;
-        }
-        ha_entity_t *e = &s_entities[s_count];
-        memset(e, 0, sizeof(*e));
-        e->type = TYPES[t].type;
-        copy_str(e->id, sizeof(e->id), id, "");
-        copy_str(e->name, sizeof(e->name), cJSON_GetObjectItem(item, "name"), e->id);
-        copy_str(e->get, sizeof(e->get), cJSON_GetObjectItem(item, "get"), TYPES[t].get);
-        copy_str(e->unit, sizeof(e->unit), cJSON_GetObjectItem(item, "unit"), "");
-        const cJSON *set = cJSON_GetObjectItem(item, "set");
-        copy_str(e->set_service, sizeof(e->set_service), cJSON_GetObjectItem(set, "service"), TYPES[t].service);
-        copy_str(e->set_field, sizeof(e->set_field), cJSON_GetObjectItem(set, "field"), TYPES[t].field);
-        if (cJSON_IsFalse(set)) e->set_service[0] = '\0';   // "set": false makes it read-only
-        snprintf(e->text, sizeof(e->text), "--");
-        ESP_LOGI(TAG, "Entity %d: %s (%s), get %s%s%s", s_count, e->id, TYPES[t].name, e->get,
-                 e->set_service[0] ? ", set " : "", e->set_service);
-        s_count++;
-    }
-    cJSON_Delete(root);
 
     if (ha_configured()) {
         const size_t len = strlen("Bearer ") + strlen(CONFIG_HA_TOKEN) + 1;
@@ -196,8 +119,7 @@ static esp_err_t request(const char *path, const char *body, char **response, in
     if (err == ESP_OK) {
         esp_http_client_set_header(client, "Authorization", s_auth);
         esp_http_client_set_header(client, "Content-Type", "application/json");
-        const int body_len = body ? (int)strlen(body) : 0;
-        err = esp_http_client_open(client, body_len);
+        err = esp_http_client_open(client, body ? (int)strlen(body) : 0);
     }
     if (err == ESP_OK && body && esp_http_client_write(client, body, strlen(body)) < 0) err = ESP_FAIL;
     if (err == ESP_OK && esp_http_client_fetch_headers(client) < 0) err = ESP_FAIL;
@@ -223,24 +145,6 @@ static esp_err_t request(const char *path, const char *body, char **response, in
     return ESP_OK;
 }
 
-// Pick the `get` field out of a state object: "state" or "attributes.<name>".
-static const cJSON *get_field(const cJSON *state, const char *get)
-{
-    if (strncmp(get, "attributes.", 11) == 0) {
-        return cJSON_GetObjectItem(cJSON_GetObjectItem(state, "attributes"), get + 11);
-    }
-    return cJSON_GetObjectItem(state, get);
-}
-
-static bool state_is_on(const char *s)
-{
-    static const char *const ON[] = { "on", "open", "opening", "heat", "cool", "heat_cool", "auto", "dry", "fan_only", "home" };
-    for (size_t i = 0; i < sizeof(ON) / sizeof(ON[0]); i++) {
-        if (strcmp(s, ON[i]) == 0) return true;
-    }
-    return false;
-}
-
 esp_err_t ha_refresh(int i)
 {
     if (i < 0 || i >= s_count) return ESP_ERR_INVALID_ARG;
@@ -256,85 +160,49 @@ esp_err_t ha_refresh(int i)
         free(resp);
         return ESP_FAIL;
     }
-    cJSON *state = cJSON_Parse(resp);
+    ha_reading_t r;
+    const bool ok = ha_core_parse_state(&s_entities[i], resp, &r);
     free(resp);
-    if (!state) return ESP_ERR_INVALID_RESPONSE;
-
-    const cJSON *st = cJSON_GetObjectItem(state, "state");
-    const cJSON *field = get_field(state, s_entities[i].get);
-    bool on = cJSON_IsString(st) && state_is_on(st->valuestring);
-    bool has_value = false;
-    float value = 0;
-    char text[24] = "--";
-    if (cJSON_IsNumber(field)) {
-        has_value = true;
-        value = (float)field->valuedouble;
-    } else if (cJSON_IsString(field)) {
-        char *end;
-        value = strtof(field->valuestring, &end);
-        has_value = end != field->valuestring && *end == '\0';
-    }
-    if (has_value) {
-        // Light brightness comes as 0-255; show it as a percentage like brightness_pct.
-        if (s_entities[i].type == HA_LIGHT && strcmp(s_entities[i].get, "attributes.brightness") == 0) {
-            value = value * 100.0f / 255.0f;
-        }
-        snprintf(text, sizeof(text), "%.*f%s%s", value == (int)value ? 0 : 1, value,
-                 s_entities[i].unit[0] ? " " : "", s_entities[i].unit);
-    } else if (cJSON_IsString(field)) {
-        snprintf(text, sizeof(text), "%s", field->valuestring);
-    } else if (cJSON_IsNull(field) && cJSON_IsString(st)) {
-        snprintf(text, sizeof(text), "%s", st->valuestring);   // e.g. a light that is off
-    }
-    cJSON_Delete(state);
+    if (!ok) return ESP_ERR_INVALID_RESPONSE;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
     ha_entity_t *e = &s_entities[i];
-    const bool changed = !e->valid || e->on != on || e->has_value != has_value || e->value != value ||
-                         strcmp(e->text, text) != 0;
+    const bool changed = !e->valid || e->on != r.on || e->has_value != r.has_value || e->value != r.value ||
+                         strcmp(e->text, r.text) != 0;
     e->valid = true;
-    e->on = on;
-    e->has_value = has_value;
-    e->value = value;
-    snprintf(e->text, sizeof(e->text), "%s", text);
+    e->on = r.on;
+    e->has_value = r.has_value;
+    e->value = r.value;
+    snprintf(e->text, sizeof(e->text), "%s", r.text);
     e->updated_us = esp_timer_get_time();
     if (changed) s_generation++;
     xSemaphoreGive(s_lock);
     return ESP_OK;
 }
 
-static esp_err_t call_service(int i, const char *domain, const char *service, const char *field, float value)
+static esp_err_t call_service(int i, const char *path, const char *body)
 {
-    char path[96];
-    snprintf(path, sizeof(path), "/api/services/%s/%s", domain, service);
-    char body[160];
-    if (field) {
-        snprintf(body, sizeof(body), "{\"entity_id\":\"%s\",\"%s\":%g}", s_entities[i].id, field, value);
-    } else {
-        snprintf(body, sizeof(body), "{\"entity_id\":\"%s\"}", s_entities[i].id);
-    }
     char *resp = NULL;
     int status = 0;
     esp_err_t err = request(path, body, &resp, &status);
     if (err != ESP_OK) return err;
     free(resp);
     if (status != 200) {
-        ESP_LOGW(TAG, "%s.%s for %s: HTTP %d", domain, service, s_entities[i].id, status);
+        ESP_LOGW(TAG, "POST %s for %s: HTTP %d", path, s_entities[i].id, status);
         return ESP_FAIL;
     }
-    ESP_LOGI(TAG, "%s.%s for %s", domain, service, s_entities[i].id);
+    ESP_LOGI(TAG, "POST %s for %s", path, s_entities[i].id);
     return ha_refresh(i);   // show the new state right away
 }
 
 esp_err_t ha_set_on(int i, bool on)
 {
     if (i < 0 || i >= s_count) return ESP_ERR_INVALID_ARG;
-    if (!ha_type_switchable(s_entities[i].type)) return ESP_ERR_NOT_SUPPORTED;
-    char domain[24];
-    entity_domain(s_entities[i].id, domain, sizeof(domain));
-    const char *service = s_entities[i].type == HA_COVER ? (on ? "open_cover" : "close_cover")
-                                                         : (on ? "turn_on" : "turn_off");
-    return call_service(i, domain, service, NULL, 0);
+    char path[96], body[160];
+    if (!ha_core_toggle_request(&s_entities[i], on, path, sizeof(path), body, sizeof(body))) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    return call_service(i, path, body);
 }
 
 esp_err_t ha_toggle(int i)
@@ -347,13 +215,11 @@ esp_err_t ha_toggle(int i)
 esp_err_t ha_set_value(int i, float value)
 {
     if (i < 0 || i >= s_count) return ESP_ERR_INVALID_ARG;
-    const ha_entity_t *e = &s_entities[i];
-    if (!ha_entity_settable(e) || !e->set_field[0]) return ESP_ERR_NOT_SUPPORTED;
-    char domain[24];
-    entity_domain(e->set_service, domain, sizeof(domain));
-    const char *dot = strchr(e->set_service, '.');
-    if (!dot) return ESP_ERR_INVALID_ARG;
-    return call_service(i, domain, dot + 1, e->set_field, value);
+    char path[96], body[160];
+    if (!ha_core_value_request(&s_entities[i], value, path, sizeof(path), body, sizeof(body))) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    return call_service(i, path, body);
 }
 
 static void poll_task(void *arg)
