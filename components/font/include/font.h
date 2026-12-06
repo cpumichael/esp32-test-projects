@@ -23,7 +23,7 @@ typedef struct {
 
 // Atkinson Hyperlegible (SIL Open Font License, components/font/licenses/Atkinson-OFL.txt).
 extern const font_t font_atkinson12, font_atkinson14, font_atkinson16, font_atkinson24;
-extern const font_t font_atkinson_bold12, font_atkinson_bold16, font_atkinson_bold24, font_atkinson_bold40;
+extern const font_t font_atkinson_bold12, font_atkinson_bold16, font_atkinson_bold18, font_atkinson_bold24, font_atkinson_bold40;
 
 // Glyph for `ch`, falling back to '?' outside the font's range.
 static inline const font_glyph_t *font_glyph(const font_t *f, char ch)

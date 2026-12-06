@@ -10,6 +10,8 @@
 #include "board.h"
 #include "lcd.h"
 #include "touch.h"
+#include "web.h"
+#include "wifi.h"
 
 static const char *TAG = "lcd_demo";
 extern const uint8_t cosmic_cliffs_start[] asm("_binary_cosmic_cliffs_jpg_start");
@@ -265,15 +267,15 @@ typedef struct {
 
 static const theme_t THEMES[] = {
     { "Midnight",  LCD_RGB(14, 18, 30),  LCD_RGB(32, 40, 64),    LCD_WHITE,              LCD_RGB(150, 156, 170),
-                   LCD_RGB(0, 170, 255), LCD_WHITE,              LCD_RGB(60, 66, 84) },
+                   LCD_RGB(0, 170, 255), LCD_BLACK,              LCD_RGB(60, 66, 84) },
     { "Light",     LCD_RGB(236, 239, 244), LCD_RGB(255, 255, 255), LCD_RGB(20, 24, 32),  LCD_RGB(96, 104, 118),
                    LCD_RGB(0, 110, 220), LCD_WHITE,              LCD_RGB(196, 202, 212) },
     { "Graphite",  LCD_RGB(22, 22, 22),  LCD_RGB(46, 46, 46),    LCD_RGB(235, 235, 235), LCD_RGB(150, 150, 150),
                    LCD_RGB(255, 140, 0), LCD_BLACK,              LCD_RGB(80, 80, 80) },
     { "Ocean",     LCD_RGB(0, 43, 54),   LCD_RGB(7, 54, 66),     LCD_RGB(238, 232, 213), LCD_RGB(147, 161, 161),
-                   LCD_RGB(42, 161, 152), LCD_WHITE,             LCD_RGB(88, 110, 117) },
+                   LCD_RGB(42, 161, 152), LCD_BLACK,             LCD_RGB(88, 110, 117) },
     { "Rose",      LCD_RGB(30, 20, 28),  LCD_RGB(58, 38, 54),    LCD_RGB(250, 235, 245), LCD_RGB(184, 152, 172),
-                   LCD_RGB(255, 90, 140), LCD_WHITE,             LCD_RGB(92, 62, 82) },
+                   LCD_RGB(255, 90, 140), LCD_BLACK,             LCD_RGB(92, 62, 82) },
     { "Terminal",  LCD_BLACK,            LCD_RGB(0, 36, 12),     LCD_RGB(60, 255, 120),  LCD_RGB(0, 160, 70),
                    LCD_RGB(0, 220, 90),  LCD_BLACK,              LCD_RGB(0, 72, 30) },
     { "Amber",     LCD_BLACK,            LCD_RGB(44, 28, 0),     LCD_RGB(255, 176, 0),   LCD_RGB(176, 112, 0),
@@ -286,7 +288,8 @@ static int s_theme;
 #define T (&THEMES[s_theme])
 
 #define BTN_R       8        // corner radius for buttons and cards
-#define PRESS_MIX   80       // pressed shade: fill mixed this much (of 255) toward the text colour
+#define PRESS_DARKEN 128     // pressed primary: accent mixed this much (of 255) toward black (50 %)
+#define PRESS_TINT   72      // pressed secondary/neutral: fill mixed this much toward the accent
 
 #define SLIDER_X    28
 #define SLIDER_W    264
@@ -353,20 +356,39 @@ static void status_bar(const char *title, const char *right)
     }
 }
 
-// Button styles. Pressed: the whole button turns a shade toward the text colour.
+// Button styles. Pressed (shown while the finger is down): primary darkens its accent,
+// secondary and neutral get an accent tint. Neither depends on the text colour, which
+// equals or nearly equals the accent in some themes (Amber, Terminal).
 enum { BTN_PRIMARY, BTN_SECONDARY, BTN_NEUTRAL };
+
+static void button_colors(int style, bool pressed, uint16_t *fill, uint16_t *border, uint16_t *text)
+{
+    switch (style) {
+    case BTN_PRIMARY:
+        *fill = pressed ? lcd_mix(T->accent, LCD_BLACK, PRESS_DARKEN) : T->accent;
+        *border = *fill;
+        // A black label is unreadable on the darkened accent, so it turns white while pressed.
+        *text = pressed && T->on_accent == LCD_BLACK ? LCD_WHITE : T->on_accent;
+        break;
+    case BTN_SECONDARY:
+        *fill = pressed ? lcd_mix(T->bg, T->accent, PRESS_TINT) : T->bg;
+        *border = T->accent;
+        *text = T->accent;
+        break;
+    default:
+        *fill = pressed ? lcd_mix(T->surface, T->accent, PRESS_TINT) : T->surface;
+        *border = T->track;
+        *text = T->text;
+        break;
+    }
+}
 
 static void draw_button(box_t b, const char *label, int style, bool pressed)
 {
     uint16_t fill, border, text;
-    switch (style) {
-    case BTN_PRIMARY:   fill = T->accent;  border = fill;      text = T->on_accent; break;
-    case BTN_SECONDARY: fill = T->bg;      border = T->accent; text = T->accent;    break;
-    default:            fill = T->surface; border = T->track;  text = T->text;      break;
-    }
-    if (pressed) fill = lcd_mix(fill, T->text, PRESS_MIX);
+    button_colors(style, pressed, &fill, &border, &text);
     lcd_round_box(b.x, b.y, b.w, b.h, BTN_R, border == fill ? 0 : 2, border, fill, T->bg);
-    label_in_box(b, label, &font_atkinson16, text, fill);
+    label_in_box(b, label, &font_atkinson_bold18, text, fill);
 }
 
 static void draw_buttons(int pressed)
@@ -382,7 +404,7 @@ static void draw_toggle(bool on)
     const int d = b.h - 6;
     const lcd_shape_t layers[] = {
         { b.x, b.y, b.w, b.h, b.h / 2, on ? T->accent : T->track },
-        { on ? b.x + b.w - d - 3 : b.x + 3, b.y + 3, d, d, d / 2, on ? T->on_accent : T->dim },
+        { on ? b.x + b.w - d - 3 : b.x + 3, b.y + 3, d, d, d / 2, on ? LCD_WHITE : T->dim },
     };
     lcd_round_layers(b.x, b.y, b.w, b.h, T->surface, layers, 2);
 }
@@ -601,13 +623,29 @@ static void show_themes(void)
     lcd_text_font(16, 222, "Tap: next theme | title: redraw | hold slider: sweep", &font_atkinson12, T->dim, T->bg);
 }
 
-static bool press_button(box_t b, const char *label, int style)
+// Track a press that started inside button b: pressed while the finger is on the button,
+// normal when it slides off. Returns 1 if released on the button, 0 if not, -1 on a
+// display error.
+static int track_press(box_t b, const char *label, int style, int x, int y)
 {
+    bool shown = true;
     draw_button(b, label, style, true);
-    if (!flush_display()) return false;
-    delay_ms(150);
-    draw_button(b, label, style, false);
-    return flush_display();
+    if (!flush_display()) return -1;
+    bool inside = true;
+    do {
+        inside = in_box(b, x, y);
+        if (inside != shown) {
+            shown = inside;
+            draw_button(b, label, style, shown);
+            if (!flush_display()) return -1;
+        }
+        delay_ms(POLL_MS);
+    } while (touch_read(&x, &y, NULL, NULL));
+    if (shown) {
+        draw_button(b, label, style, false);
+        if (!flush_display()) return -1;
+    }
+    return inside ? 1 : 0;
 }
 
 // Visual check: sweep the knob 1 -> 100 -> 1 three times without touching the backlight.
@@ -708,6 +746,24 @@ static bool gallery(void)
         while (!redraw) {
             while (!touch_read(&x, &y, NULL, NULL)) delay_ms(POLL_MS);
             const int start_x = x, start_y = y;
+            if (page == PAGE_WIDGETS || page == PAGE_THEMES) {
+                static const box_t boxes[] = { BTN_DRAW, BTN_OK, BTN_CANCEL };
+                static const int styles[] = { BTN_PRIMARY, BTN_SECONDARY, BTN_NEUTRAL };
+                const char *const widget_labels[] = { "Draw", "OK", "Cancel" };
+                const char *const theme_labels[] = { "Start", "Edit", "Cancel" };
+                int hit = -1;
+                for (int i = 0; i < 3; i++) if (in_box(boxes[i], x, y)) hit = i;
+                if (hit >= 0) {
+                    const char *label = (page == PAGE_WIDGETS ? widget_labels : theme_labels)[hit];
+                    int released = track_press(boxes[hit], label, styles[hit], x, y);
+                    if (released < 0) return false;
+                    if (released) {
+                        ESP_LOGI(TAG, "Button: %s", label);
+                        if (page == PAGE_WIDGETS && hit == 0) return true;   // Draw opens the canvas
+                    }
+                    continue;
+                }
+            }
             if ((page == PAGE_WIDGETS || page == PAGE_THEMES) && y >= SLIDER_Y - 16 && y <= SLIDER_Y + 16) {
                 if (!slider_drag(x)) return false;
                 continue;
@@ -723,9 +779,7 @@ static bool gallery(void)
 
             if (max_motion <= TAP_SLOP_PX) {
                 if (page == PAGE_WIDGETS) {
-                    if (in_box(BTN_DRAW, start_x, start_y)) return true;
-                    if (in_box(BTN_OK, start_x, start_y) && !press_button(BTN_OK, "OK", BTN_SECONDARY)) return false;
-                    if (in_box(BTN_CANCEL, start_x, start_y) && !press_button(BTN_CANCEL, "Cancel", BTN_NEUTRAL)) return false;
+                    // Buttons are handled on touch-down above; other taps do nothing here.
                 } else if (page == PAGE_GAMMA) {
                     esp_err_t gerr = lcd_set_gamma((lcd_get_gamma() + 1) % lcd_gamma_count());
                     ESP_LOGI(TAG, "Gamma: %s (%s)", lcd_gamma_name(lcd_get_gamma()), esp_err_to_name(gerr));
@@ -737,10 +791,7 @@ static bool gallery(void)
                     bool ok = true;
                     if (start_y < 26) {
                         redraw = true;   // the title redraws the page in the same theme
-                    } else if (in_box(BTN_DRAW, start_x, start_y)) ok = press_button(BTN_DRAW, "Start", BTN_PRIMARY);
-                    else if (in_box(BTN_OK, start_x, start_y)) ok = press_button(BTN_OK, "Edit", BTN_SECONDARY);
-                    else if (in_box(BTN_CANCEL, start_x, start_y)) ok = press_button(BTN_CANCEL, "Cancel", BTN_NEUTRAL);
-                    else if (in_box((box_t){ TOGGLE.x - 40, TOGGLE.y - 10, TOGGLE.w + 50, TOGGLE.h + 20 }, start_x, start_y)) {
+                    } else if (in_box((box_t){ TOGGLE.x - 40, TOGGLE.y - 10, TOGGLE.w + 50, TOGGLE.h + 20 }, start_x, start_y)) {
                         s_toggle = !s_toggle;
                         draw_toggle(s_toggle);
                         ok = flush_display();
@@ -879,6 +930,9 @@ void app_main(void)
     ESP_LOGI(TAG, "Built-in LCD + touch demo");
     board_log_chip_info();
     board_leds_init();
+    // Non-blocking: the demo runs the same without Wi-Fi. Screenshots need the framebuffer.
+    wifi_start();
+    web_start();
 
     if (lcd_init() != ESP_OK) {
         // No built-in LCD on this board (or init failed): fast-blink the LEDs.
@@ -890,10 +944,11 @@ void app_main(void)
 
     bool have_touch = touch_init() == ESP_OK;
     if (!benchmark("direct")) return;
-#if LCD_DEMO_FRAMEBUFFER
+#if CONFIG_SPIRAM
+    // The framebuffer keeps a copy of the screen for GET /screenshot.bmp.
     esp_err_t err = lcd_enable_framebuffer();
     if (err == ESP_ERR_NO_MEM) {
-        ESP_LOGW(TAG, "PSRAM framebuffer unavailable; using direct drawing");
+        ESP_LOGW(TAG, "PSRAM framebuffer unavailable; using direct drawing (no screenshots)");
     } else if (err != ESP_OK) {
         ESP_LOGE(TAG, "Framebuffer initialization failed: %s", esp_err_to_name(err));
         return;

@@ -81,13 +81,20 @@ void lcd_round_box(int x, int y, int w, int h, int r, int thick, uint16_t border
 
 // Overlapping rounded shapes (a knob on a track, a fill inside a border): composited in
 // order over bg in one pass over the box (x, y, w, h), so no shape's corners paint over
-// another. With the framebuffer, the starting pixels are what's already drawn. Up to 8 shapes.
+// another. Every pixel of the box is painted (bg where no shape covers it), in both direct
+// and framebuffer mode, so a redraw replaces what was there. Up to 8 shapes.
 typedef struct { int x, y, w, h, r; uint16_t color; } lcd_shape_t;
 void lcd_round_layers(int x, int y, int w, int h, uint16_t bg, const lcd_shape_t *shapes, int n);
 
 // Start a black RGB565 framebuffer in PSRAM. Call lcd_flush() to present a drawing update.
 // A failed allocation leaves direct drawing active.
 esp_err_t lcd_enable_framebuffer(void);
+
+// Copy the current screen (RGB565, normal byte order, 320x240) into dst. Waits up to
+// timeout_ms for the drawing task to finish its current update (its next lcd_flush()),
+// so a half-drawn widget is never captured. Safe to call from another task. Needs the
+// framebuffer: ESP_ERR_INVALID_STATE without it.
+esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms);
 
 // Present changed framebuffer regions, wait for DMA, and return any latched transfer error.
 esp_err_t lcd_flush(void);

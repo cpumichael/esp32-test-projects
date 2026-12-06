@@ -4,8 +4,12 @@
 # Other on-board pins (not used by our apps yet): I2S MCK 4, BCK 5, DIN 6, WS 7, DOUT 8;
 # amplifier enable 1; SD card (SDMMC) CLK 38, D0 39, CMD 40, D1 41, D3 47, D2 48; Boot button 0.
 CONFIG_IDF_TARGET="esp32s3"
-# 16 MB flash and 8 MB octal PSRAM (detected on the board; PSRAM not enabled yet)
+# 16 MB flash and 8 MB octal PSRAM (80 MHz). IGNORE_NOTFOUND keeps a board without PSRAM booting.
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 CONFIG_BOARD_NAME="Freenove FNK0104B (ESP32-S3 + ILI9341)"
 # Onboard LED: one WS2812 RGB LED (GRB) on the back, GPIO42 (confirmed).
 CONFIG_BOARD_LED_TYPE_WS2812=y

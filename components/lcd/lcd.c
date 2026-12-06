@@ -19,6 +19,7 @@ static const char *TAG = "lcd";
 #include "font5x7.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #define LCD_HOST    SPI2_HOST
 #define LCD_W       320          // landscape (panel is 240x320 portrait, rotated with swap_xy)
@@ -52,6 +53,9 @@ static SemaphoreHandle_t s_done;        // counting: given once per completed co
 static esp_err_t s_draw_error;
 static uint32_t s_window_count;
 static uint16_t *s_frame;
+// Held by the drawing task from its first framebuffer write until lcd_flush(), so
+// lcd_snapshot() only ever copies complete updates.
+static SemaphoreHandle_t s_frame_lock;
 
 typedef struct {
     int left, top, right, bottom;  // exclusive right and bottom
@@ -191,8 +195,23 @@ static int region_pixels(lcd_region_t region)
 }
 
 // Merge nearby writes. Stage a distant region before the next draw to avoid sending the gap.
+static void frame_lock(void)
+{
+    if (s_frame_lock && xSemaphoreGetMutexHolder(s_frame_lock) != xTaskGetCurrentTaskHandle()) {
+        xSemaphoreTake(s_frame_lock, portMAX_DELAY);
+    }
+}
+
+static void frame_unlock(void)
+{
+    if (s_frame_lock && xSemaphoreGetMutexHolder(s_frame_lock) == xTaskGetCurrentTaskHandle()) {
+        xSemaphoreGive(s_frame_lock);
+    }
+}
+
 static bool mark_dirty(lcd_region_t region)
 {
+    frame_lock();
     if (s_dirty.right == s_dirty.left) {
         s_dirty = region;
         return true;
@@ -215,7 +234,19 @@ static bool mark_dirty(lcd_region_t region)
 esp_err_t lcd_flush(void)
 {
     if (s_draw_error == ESP_OK && present_dirty()) wait_seq(s_queued);
+    frame_unlock();
     return s_draw_error;
+}
+
+esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms)
+{
+    if (!dst) return ESP_ERR_INVALID_ARG;
+    if (!s_frame || !s_frame_lock) return ESP_ERR_INVALID_STATE;
+    const bool locked = xSemaphoreTake(s_frame_lock, pdMS_TO_TICKS(timeout_ms < 0 ? 0 : timeout_ms)) == pdTRUE;
+    if (!locked) ESP_LOGW(TAG, "Snapshot: drawing did not flush within %d ms; copying anyway", timeout_ms);
+    for (int i = 0; i < LCD_W * LCD_H; i++) dst[i] = swap16(s_frame[i]);
+    if (locked) xSemaphoreGive(s_frame_lock);
+    return ESP_OK;
 }
 
 esp_err_t lcd_enable_framebuffer(void)
@@ -225,6 +256,7 @@ esp_err_t lcd_enable_framebuffer(void)
     if (err != ESP_OK || s_frame) return err;
 
     // Keep pixels in the panel's byte order so staging each row is a plain copy.
+    if (!s_frame_lock && !(s_frame_lock = xSemaphoreCreateMutex())) return ESP_ERR_NO_MEM;
     s_frame = heap_caps_calloc(LCD_W * LCD_H, sizeof(*s_frame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_frame) return ESP_ERR_NO_MEM;
     s_dirty = (lcd_region_t){ 0, 0, LCD_W, LCD_H };
@@ -483,6 +515,7 @@ esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes)
 
     const lcd_region_t screen = { 0, 0, LCD_W, LCD_H };
     if (s_frame) {
+        frame_lock();
         memcpy(s_frame, pixels, size_bytes);
         s_dirty = screen;
     } else {
@@ -822,7 +855,10 @@ static void layers_row(uint16_t *dst, int y, int x0, int x1, bool have_pixels, v
     const layers_ctx_t *c = arg;
     static uint16_t row[LCD_W];   // normal byte order while compositing
     const int n = x1 - x0;
-    for (int i = 0; i < n; i++) row[i] = have_pixels ? swap16(dst[i]) : c->bg;
+    // Always start from bg, also with the framebuffer: callers redraw a whole strip in one
+    // pass (the slider), so whatever was there before (an old knob) must be painted over.
+    (void)have_pixels;
+    for (int i = 0; i < n; i++) row[i] = c->bg;
 
     for (int k = 0; k < c->n; k++) {
         const lcd_shape_t *sh = &c->s[k];
@@ -930,6 +966,7 @@ void lcd_frame(int x, int y, int w, int h, int t, uint16_t color) {}
 int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg) { return x; }
 int lcd_text_width(const char *s, int scale) { return 0; }
 esp_err_t lcd_enable_framebuffer(void) { return ESP_ERR_NOT_SUPPORTED; }
+esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms) { return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t lcd_flush(void) { return ESP_ERR_NOT_SUPPORTED; }
 uint32_t lcd_window_count(void) { return 0; }
 void lcd_set_brightness(int percent) {}

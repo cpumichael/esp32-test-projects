@@ -63,14 +63,7 @@ The driver caches column and row ranges independently and sends RAMWR for each d
 
 ## Optional PSRAM framebuffer
 
-On the FNK0104B, opt in with:
-
-```sh
-LCD_FRAMEBUFFER=1 ./idf.sh fnk0104b lcd_demo build
-LCD_FRAMEBUFFER=1 ./idf.sh fnk0104b lcd_demo flash -p /dev/cu.usbmodem101
-```
-
-The wrapper gives the framebuffer demo its own build directory and sdkconfig. It enables 80 MHz octal PSRAM, runs the benchmark in both modes at the same board-configured LCD SPI clock, then uses the framebuffer for the touch demo. The regular build uses direct drawing.
+The FNK0104B board profile enables its 80 MHz octal PSRAM, and `lcd_demo` turns the framebuffer on whenever PSRAM is available: it keeps the copy of the screen that `GET /screenshot.bmp` serves. The demo runs the benchmark in both modes at boot, then uses the framebuffer. (This used to be an opt-in `LCD_FRAMEBUFFER=1` build.)
 
 The framebuffer holds 150 KiB of RGB565 pixels in panel byte order. Nearby writes share a dirty rectangle. When merging would send too much of the space between writes, the driver queues the current rectangle and starts another. Both paths send pixels through the same two internal DMA buffers. The framebuffer opens a separate panel window for each DMA band so any loss of cursor alignment stays within the affected band. `lcd_flush()` queues any pending region and waits for all SPI transfers.
 
