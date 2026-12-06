@@ -1,4 +1,5 @@
 #include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 #include "board.h"
 #include "wifi.h"
@@ -17,6 +18,7 @@ static const char *TAG = "wifi";
 #define RETRY_MAX_MS 30000
 
 static volatile bool s_connected;
+static char s_ip[16];   // dotted IPv4 while connected, "" otherwise
 static uint32_t s_retry_ms = RETRY_MIN_MS;
 static TimerHandle_t s_retry_timer;
 
@@ -32,15 +34,19 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *d = data;
         s_connected = false;
+        s_ip[0] = '\0';
         ESP_LOGW(TAG, "Disconnected (reason %d), retrying in %" PRIu32 " ms", d->reason, s_retry_ms);
         // Retry with exponential backoff, from a timer so the event loop isn't blocked.
         xTimerChangePeriod(s_retry_timer, pdMS_TO_TICKS(s_retry_ms), 0);
         s_retry_ms = s_retry_ms * 2 > RETRY_MAX_MS ? RETRY_MAX_MS : s_retry_ms * 2;
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *e = data;
+        snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&e->ip_info.ip));
         s_connected = true;
         s_retry_ms = RETRY_MIN_MS;
-        ESP_LOGI(TAG, "Connected: IP " IPSTR ", http://%s.local/", IP2STR(&e->ip_info.ip), CONFIG_WIFI_HOSTNAME);
+        wifi_ap_record_t ap;
+        const int rssi = esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0;
+        ESP_LOGI(TAG, "Connected: IP %s, RSSI %d dBm, http://%s.local/", s_ip, rssi, CONFIG_WIFI_HOSTNAME);
     }
 }
 
@@ -96,6 +102,10 @@ void wifi_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
+#if !CONFIG_WIFI_POWER_SAVE
+    // Keep the radio awake so ARP, mDNS and HTTP requests get answered right away.
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+#endif
 
     start_mdns();
     ESP_LOGI(TAG, "Connecting to the configured Wi-Fi network");
@@ -104,4 +114,9 @@ void wifi_start(void)
 bool wifi_is_connected(void)
 {
     return s_connected;
+}
+
+const char *wifi_ip_str(void)
+{
+    return s_ip;
 }

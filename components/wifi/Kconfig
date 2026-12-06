@@ -15,4 +15,12 @@ menu "Wi-Fi"
         string "Hostname (reachable as <hostname>.local via mDNS)"
         default "esp32"
 
+    config WIFI_POWER_SAVE
+        bool "Station power save (modem sleep)"
+        default y
+        help
+            Lets the radio sleep between beacons. Saves power, but the board misses
+            ARP and mDNS broadcasts and answers late, so a host may see it as down.
+            Turn it off for apps that serve requests (lcd_demo's screenshots).
+
 endmenu

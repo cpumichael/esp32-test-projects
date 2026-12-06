@@ -80,7 +80,12 @@ static esp_err_t screenshot_get(httpd_req_t *req)
 
     httpd_resp_set_type(req, "image/bmp");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof(hdr)) != ESP_OK) return ESP_FAIL;
+    // Don't let browsers park idle keep-alive sockets in httpd's few slots during auto-refresh.
+    httpd_resp_set_hdr(req, "Connection", "close");
+    if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof(hdr)) != ESP_OK) {
+        ESP_LOGW(TAG, "Screenshot: client went away during the header");
+        return ESP_FAIL;
+    }
 
     // Bottom-up rows; the chip is little-endian, so each uint16_t is already in BMP byte order.
     static uint8_t chunk[ROWS_PER_CHUNK * 320 * 2];
@@ -90,7 +95,10 @@ static esp_err_t screenshot_get(httpd_req_t *req)
         for (; n < rows_per_chunk && y >= 0; n++, y--) {
             memcpy(chunk + n * row_bytes, &s_shot[y * w], row_bytes);
         }
-        if (httpd_resp_send_chunk(req, (const char *)chunk, n * row_bytes) != ESP_OK) return ESP_FAIL;
+        if (httpd_resp_send_chunk(req, (const char *)chunk, n * row_bytes) != ESP_OK) {
+            ESP_LOGW(TAG, "Screenshot: send failed after %d ms", (int)((esp_timer_get_time() - t0) / 1000));
+            return ESP_FAIL;
+        }
     }
     httpd_resp_send_chunk(req, NULL, 0);
     ESP_LOGI(TAG, "Screenshot: copy %d ms, total %d ms", (int)((t_copy - t0) / 1000),

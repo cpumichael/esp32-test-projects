@@ -1,6 +1,8 @@
 # App-specific config overrides. Board settings (target, flash, pins) live in boards/<board>/board.defaults.
 CONFIG_WIFI_HOSTNAME="lcd-demo"
 CONFIG_MDNS_ENABLE_CONSOLE_CLI=n
+# Answer requests right away (modem sleep makes the board miss ARP/mDNS broadcasts).
+CONFIG_WIFI_POWER_SAVE=n
 # Wi-Fi, mDNS and the HTTP server don't fit the default 1 MB app partition comfortably.
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"

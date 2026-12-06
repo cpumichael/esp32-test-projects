@@ -443,10 +443,19 @@ static int slider_percent(void)
     return lcd_get_brightness() < SLIDER_MIN ? SLIDER_MIN : lcd_get_brightness();
 }
 
+// The board's address for the screenshot URL, or the connection state.
+static const char *wifi_label(void)
+{
+    return wifi_is_connected() ? wifi_ip_str() : "Wi-Fi offline";
+}
+
 static void show_widgets(void)
 {
     lcd_fill(T->bg);
     status_bar("Widgets", NULL);
+    const char *net = wifi_label();
+    lcd_text_font(lcd_width() - 72 - lcd_text_font_width(net, &font_atkinson14), 5, net,
+                  &font_atkinson14, T->dim, T->surface);
     draw_icon(lcd_width() - 64, 5, ICON_SUN, LCD_YELLOW, T->surface);
     draw_icon(lcd_width() - 44, 5, ICON_BATTERY, LCD_GREEN, T->surface);
     draw_icon(lcd_width() - 24, 5, ICON_GEAR, T->dim, T->surface);
@@ -618,7 +627,7 @@ static void show_themes(void)
     draw_button(BTN_OK, "Edit", BTN_SECONDARY, false);
     draw_button(BTN_CANCEL, "Cancel", BTN_NEUTRAL, false);
 
-    list_row(ROW1, "Wi-Fi", "Connected", true);
+    list_row(ROW1, "Wi-Fi", wifi_label(), true);
     list_row(ROW2, "Battery", "87%", false);
     lcd_text_font(16, 222, "Tap: next theme | title: redraw | hold slider: sweep", &font_atkinson12, T->dim, T->bg);
 }

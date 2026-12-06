@@ -9,3 +9,6 @@ void wifi_start(void);
 
 // True while the board has an IP address.
 bool wifi_is_connected(void);
+
+// The board's IPv4 address as text while connected, "" otherwise.
+const char *wifi_ip_str(void);
