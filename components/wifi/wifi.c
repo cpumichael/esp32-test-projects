@@ -289,7 +289,7 @@ esp_err_t wifi_start(void)
     const bool owns_event_loop = ret == ESP_OK;
     if (!owns_event_loop && ret != ESP_ERR_INVALID_STATE) return ret;
 
-    board_radio_init();
+    ESP_GOTO_ON_ERROR(board_radio_init(), delete_loop, TAG, "Configure board antenna");
     const wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_GOTO_ON_ERROR(esp_wifi_init(&init_cfg), delete_loop, TAG, "Wi-Fi driver initialization failed");
 

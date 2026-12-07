@@ -166,7 +166,11 @@ void pir_zigbee_start(void)
         ESP_LOGE(TAG, "Cannot open Zigbee storage: %s", esp_err_to_name(err));
         return;
     }
-    board_radio_init();
+    err = board_radio_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot configure board antenna: %s", esp_err_to_name(err));
+        return;
+    }
     if (xTaskCreate(zigbee_task, "pir_zigbee", 4096, NULL, 5, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Could not start Zigbee task");
     }

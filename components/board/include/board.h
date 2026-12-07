@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include "esp_err.h"
 #include "sdkconfig.h"
 
 // Pin assignments come from the board profile (boards/<board>/board.defaults);
@@ -37,14 +38,15 @@
 #endif
 
 // Configure the onboard LED (plain GPIO or WS2812, per the board profile) and
-// the external LED, initially off. Invalid pins are logged and skipped.
+// the external LED, initially off. Failed outputs are logged and can be retried.
+// Call LED functions from the same task.
 void board_leds_init(void);
 
 // Turn all configured LEDs on or off together.
 void board_leds_set(bool on);
 
-// Select the onboard antenna on boards with an RF switch.
-void board_radio_init(void);
+// Select the onboard antenna during startup. Boards without a switch return ESP_OK.
+esp_err_t board_radio_init(void);
 
 // Log board name, chip model, core count, revision and flash size.
 void board_log_chip_info(void);
