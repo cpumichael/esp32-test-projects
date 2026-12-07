@@ -58,8 +58,8 @@ static esp_err_t screenshot_get(httpd_req_t *req)
     esp_err_t err = lcd_snapshot(s_shot, SNAPSHOT_TIMEOUT_MS);
     if (err != ESP_OK) {
         httpd_resp_set_status(req, "503 Service Unavailable");
-        return httpd_resp_sendstr(req, err == ESP_ERR_INVALID_STATE ? "No framebuffer (needs PSRAM)\n"
-                                      : err == ESP_ERR_TIMEOUT ? "Display update still in progress\n"
+        return httpd_resp_sendstr(req, err == ESP_ERR_INVALID_STATE ? "No presented framebuffer\n"
+                                      : err == ESP_ERR_TIMEOUT ? "Display snapshot timed out\n"
                                                                : "Snapshot failed\n");
     }
     const int64_t t_copy = esp_timer_get_time();

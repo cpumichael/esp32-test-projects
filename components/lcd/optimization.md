@@ -65,9 +65,9 @@ The driver caches column and row ranges independently and sends RAMWR for each d
 
 The FNK0104B board profile enables its 80 MHz octal PSRAM, and `lcd_demo` turns the framebuffer on whenever PSRAM is available: it keeps the copy of the screen that `GET /screenshot.bmp` serves. The demo runs the benchmark in both modes at boot, then uses the framebuffer. (This used to be an opt-in `LCD_FRAMEBUFFER=1` build.)
 
-The framebuffer holds 150 KiB of RGB565 pixels in panel byte order. Nearby writes share a dirty rectangle. When merging would send too much of the space between writes, the driver queues the current rectangle and starts another. Both paths send pixels through the same two internal DMA buffers. The framebuffer opens a separate panel window for each DMA band so any loss of cursor alignment stays within the affected band. `lcd_flush()` queues any pending region and waits for all SPI transfers.
+The framebuffer holds 150 KiB of RGB565 pixels in panel byte order. Nearby writes merge into as many as four pending dirty rectangles. Distant writes share a flush until that list fills. Both paths send pixels through the same two internal DMA buffers. At up to 40 MHz, the framebuffer sends at most two DMA bands per address window before resetting the panel's write position. At higher clocks it opens a separate window for each band. `lcd_flush()` sends pending regions and waits for all SPI transfers.
 
-Measured on the FNK0104B at 80 MHz LCD SPI, including DMA completion after each sample:
+Historical measurements on the FNK0104B at 80 MHz LCD SPI with one window per DMA band, including DMA completion after each sample:
 
 | Workload | Direct | PSRAM framebuffer | Windows per sample, direct → PSRAM |
 |---|---:|---:|---:|
@@ -83,6 +83,8 @@ Measured on the FNK0104B at 80 MHz LCD SPI, including DMA completion after each 
 The sprite moves 6 pixels per sample. Its erase and redraw are composited before the panel transfer. The panel still scans independently of SPI updates, so tearing is possible.
 
 At the board profile's 40 MHz setting, the diagonal stroke took 2.639 ms direct and 1.829 ms with the framebuffer. The moving sprite took 0.718 ms direct and 0.510 ms with the framebuffer.
+
+With the two-band bursts at 40 MHz, the FNK0104B boot benchmark averaged 31.882 ms per direct fill with one window and 38.320 ms per framebuffer fill with six windows. Each average includes four fills and waits for DMA completion.
 
 ## Widget primitives (40 MHz, direct drawing, after the Freenove init change)
 

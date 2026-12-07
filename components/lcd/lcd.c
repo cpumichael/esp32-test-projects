@@ -1,4 +1,5 @@
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include "lcd.h"
 #include "board.h"
@@ -31,6 +32,9 @@ static const char *TAG = "lcd";
 #define DRAW_TIMEOUT_MS 100
 // At 80 MHz, 512 pixels cost about the same as opening another small SPI window.
 #define MERGE_OVERDRAW_PIXELS 512
+#define MAX_DIRTY_REGIONS 4
+#define BURST_MAX_HZ 40000000
+#define BANDS_PER_BURST 2
 #define DRAW_BAND_PIXELS 2048    // band size for row-rendered shapes (bitmaps, AA text, rounded rects)
 
 #define ILI9341_CASET  0x2A
@@ -44,6 +48,9 @@ static const char *TAG = "lcd";
 // once the completion count reaches the sequence number of its last transfer.
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_io;
+static bool s_bus_owned;
+static bool s_ready;
+static int s_gamma = LCD_GAMMA_UNKNOWN;
 static uint16_t *s_bufs[2];             // DMA buffers, RGB565 byte-swapped for SPI
 static uint32_t s_buf_seq[2];           // s_queued after the last transfer from each buffer
 static int s_cur;                       // buffer used last
@@ -54,7 +61,8 @@ static SemaphoreHandle_t s_done;        // counting: given once per completed co
 static esp_err_t s_draw_error;
 static uint32_t s_window_count;
 static uint16_t *s_frame;
-static atomic_bool s_frame_ready;
+static atomic_bool s_frame_available;
+static bool s_frame_presented;     // guarded by s_frame_lock
 // Held by the drawing task from its first framebuffer write until lcd_flush(), so
 // lcd_snapshot() only ever copies complete updates.
 static SemaphoreHandle_t s_frame_lock;
@@ -63,7 +71,8 @@ typedef struct {
     int left, top, right, bottom;  // exclusive right and bottom
 } lcd_region_t;
 
-static lcd_region_t s_dirty;
+static lcd_region_t s_dirty[MAX_DIRTY_REGIONS];
+static int s_dirty_count;
 
 typedef struct {
     int start;
@@ -161,33 +170,38 @@ static void fill16(uint16_t *dst, uint16_t c, int n)
 
 static bool present_region(lcd_region_t region, const uint16_t *pixels, int stride)
 {
-    int width = region.right - region.left;
-    int max_rows = BUF_PIXELS / width;
-    for (int row = 0; row < region.bottom - region.top; row += max_rows) {
-        uint16_t *buf = next_buf();
-        if (!buf) return false;
-        int rows = region.bottom - region.top - row;
-        if (rows > max_rows) rows = max_rows;
-        if (width == stride) {
-            memcpy(buf, &pixels[row * stride], rows * width * sizeof(*buf));
-        } else {
-            for (int i = 0; i < rows; i++) {
-                memcpy(&buf[i * width], &pixels[(row + i) * stride], width * sizeof(*buf));
+    const int width = region.right - region.left;
+    const int height = region.bottom - region.top;
+    const int max_rows = BUF_PIXELS / width;
+    // Re-address after a bounded burst to limit how far a lost panel cursor can affect pixels.
+    const int burst_rows = max_rows * (BOARD_LCD_SPI_HZ <= BURST_MAX_HZ ? BANDS_PER_BURST : 1);
+    for (int start = 0; start < height; start += burst_rows) {
+        const int end = start + burst_rows < height ? start + burst_rows : height;
+        if (!begin(region.left, region.top + start, width, end - start)) return false;
+        for (int row = start; row < end; row += max_rows) {
+            uint16_t *buf = next_buf();
+            if (!buf) return false;
+            const int rows = end - row < max_rows ? end - row : max_rows;
+            if (width == stride) {
+                memcpy(buf, &pixels[row * stride], rows * width * sizeof(*buf));
+            } else {
+                for (int i = 0; i < rows; i++) {
+                    memcpy(&buf[i * width], &pixels[(row + i) * stride], width * sizeof(*buf));
+                }
             }
+            if (!send(rows * width)) return false;
         }
-        // Re-address each band. An interrupted SPI write can leave the panel's
-        // GRAM cursor out of step with the framebuffer on the next transaction.
-        if (!begin(region.left, region.top + row, width, rows) || !send(rows * width)) return false;
     }
     return true;
 }
 
 static bool present_dirty(void)
 {
-    const lcd_region_t region = s_dirty;
-    if (region.left == region.right) return true;
-    if (!present_region(region, &s_frame[region.top * LCD_W + region.left], LCD_W)) return false;
-    s_dirty = (lcd_region_t){0};
+    for (int i = 0; i < s_dirty_count; i++) {
+        const lcd_region_t region = s_dirty[i];
+        if (!present_region(region, &s_frame[region.top * LCD_W + region.left], LCD_W)) return false;
+    }
+    s_dirty_count = 0;
     return true;
 }
 
@@ -196,7 +210,6 @@ static int region_pixels(lcd_region_t region)
     return (region.right - region.left) * (region.bottom - region.top);
 }
 
-// Merge nearby writes. Stage a distant region before the next draw to avoid sending the gap.
 static void frame_lock(void)
 {
     if (s_frame_lock && xSemaphoreGetMutexHolder(s_frame_lock) != xTaskGetCurrentTaskHandle()) {
@@ -214,28 +227,34 @@ static void frame_unlock(void)
 static bool mark_dirty(lcd_region_t region)
 {
     frame_lock();
-    if (s_dirty.right == s_dirty.left) {
-        s_dirty = region;
-        return true;
+    for (int i = 0; i < s_dirty_count;) {
+        const lcd_region_t dirty = s_dirty[i];
+        const lcd_region_t merged = {
+            .left = region.left < dirty.left ? region.left : dirty.left,
+            .top = region.top < dirty.top ? region.top : dirty.top,
+            .right = region.right > dirty.right ? region.right : dirty.right,
+            .bottom = region.bottom > dirty.bottom ? region.bottom : dirty.bottom,
+        };
+        if (region_pixels(merged) <= region_pixels(dirty) + region_pixels(region) + MERGE_OVERDRAW_PIXELS) {
+            region = merged;
+            s_dirty[i] = s_dirty[--s_dirty_count];
+            i = 0;   // the larger region may now merge with an earlier entry
+        } else {
+            i++;
+        }
     }
-    lcd_region_t merged = {
-        .left = region.left < s_dirty.left ? region.left : s_dirty.left,
-        .top = region.top < s_dirty.top ? region.top : s_dirty.top,
-        .right = region.right > s_dirty.right ? region.right : s_dirty.right,
-        .bottom = region.bottom > s_dirty.bottom ? region.bottom : s_dirty.bottom,
-    };
-    if (region_pixels(merged) <= region_pixels(s_dirty) + region_pixels(region) + MERGE_OVERDRAW_PIXELS) {
-        s_dirty = merged;
-    } else {
-        if (!present_dirty()) return false;
-        s_dirty = region;
-    }
+    if (s_dirty_count == MAX_DIRTY_REGIONS && !present_dirty()) return false;
+    s_dirty[s_dirty_count++] = region;
     return true;
 }
 
 esp_err_t lcd_flush(void)
 {
-    if (s_draw_error == ESP_OK && present_dirty()) wait_seq(s_queued);
+    if (!s_ready) return ESP_ERR_INVALID_STATE;
+    frame_lock();
+    if (s_draw_error == ESP_OK && present_dirty() && wait_seq(s_queued) && s_frame) {
+        s_frame_presented = true;
+    }
     frame_unlock();
     return s_draw_error;
 }
@@ -243,27 +262,36 @@ esp_err_t lcd_flush(void)
 esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms)
 {
     if (!dst) return ESP_ERR_INVALID_ARG;
-    if (!atomic_load_explicit(&s_frame_ready, memory_order_acquire)) return ESP_ERR_INVALID_STATE;
+    if (!atomic_load_explicit(&s_frame_available, memory_order_acquire)) return ESP_ERR_INVALID_STATE;
     if (xSemaphoreTake(s_frame_lock, pdMS_TO_TICKS(timeout_ms < 0 ? 0 : timeout_ms)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
-    for (int i = 0; i < LCD_W * LCD_H; i++) dst[i] = swap16(s_frame[i]);
+    esp_err_t err = s_draw_error;
+    if (err == ESP_OK && !s_frame_presented) err = ESP_ERR_INVALID_STATE;
+    if (err == ESP_OK) {
+        for (int i = 0; i < LCD_W * LCD_H; i++) dst[i] = swap16(s_frame[i]);
+    }
     xSemaphoreGive(s_frame_lock);
-    return ESP_OK;
+    return err;
 }
 
 esp_err_t lcd_enable_framebuffer(void)
 {
-    if (!s_panel) return ESP_ERR_INVALID_STATE;
+    if (!s_ready) return ESP_ERR_INVALID_STATE;
     esp_err_t err = lcd_flush();
     if (err != ESP_OK || s_frame) return err;
 
     // Keep pixels in the panel's byte order so staging each row is a plain copy.
     if (!s_frame_lock && !(s_frame_lock = xSemaphoreCreateMutex())) return ESP_ERR_NO_MEM;
     s_frame = heap_caps_calloc(LCD_W * LCD_H, sizeof(*s_frame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_frame) return ESP_ERR_NO_MEM;
-    s_dirty = (lcd_region_t){ 0, 0, LCD_W, LCD_H };
-    atomic_store_explicit(&s_frame_ready, true, memory_order_release);
+    if (!s_frame) {
+        vSemaphoreDelete(s_frame_lock);
+        s_frame_lock = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    s_dirty[0] = (lcd_region_t){ 0, 0, LCD_W, LCD_H };
+    s_dirty_count = 1;
+    atomic_store_explicit(&s_frame_available, true, memory_order_release);
     return ESP_OK;
 }
 
@@ -312,14 +340,31 @@ static const ili9341_vendor_config_t s_alt_vendor = {
 #define BL_HZ       20000
 #define BL_BITS     LEDC_TIMER_10_BIT
 #define BL_FULL     (1u << 10)
+#if CONFIG_BOARD_LCD_BL_ACTIVE_HIGH
+#define BL_ON_LEVEL 1
+#else
+#define BL_ON_LEVEL 0
+#endif
 
 static bool s_bl_pwm;            // LEDC set up (else plain GPIO on/off)
+static bool s_bl_timer_ready;
+static bool s_bl_gpio_ready;
 static bool s_bl_on;
 static int s_brightness = 100;   // percent, kept while the backlight is off
 
-static void bl_init(void)
+static esp_err_t bl_release_timer(void)
 {
-    if (BOARD_LCD_BL_GPIO < 0) return;
+    if (!s_bl_timer_ready) return ESP_OK;
+    const ledc_timer_config_t timer = { .speed_mode = BL_MODE, .timer_num = BL_TIMER, .deconfigure = true };
+    esp_err_t err = ledc_timer_pause(BL_MODE, BL_TIMER);
+    if (err == ESP_OK) err = ledc_timer_config(&timer);
+    if (err == ESP_OK) s_bl_timer_ready = false;
+    return err;
+}
+
+static esp_err_t bl_init(void)
+{
+    if (BOARD_LCD_BL_GPIO < 0) return ESP_OK;
     const ledc_timer_config_t timer = {
         .speed_mode = BL_MODE,
         .duty_resolution = BL_BITS,
@@ -338,26 +383,31 @@ static void bl_init(void)
 #endif
     };
     esp_err_t err = ledc_timer_config(&timer);
-    if (err == ESP_OK) err = ledc_channel_config(&channel);
+    if (err == ESP_OK) {
+        s_bl_timer_ready = true;
+        err = ledc_channel_config(&channel);
+    }
     if (err == ESP_OK) {
         s_bl_pwm = true;
-        return;
+        return ESP_OK;
     }
     ESP_LOGW(TAG, "Backlight PWM unavailable (%s); using on/off", esp_err_to_name(err));
-    gpio_reset_pin(BOARD_LCD_BL_GPIO);
-    gpio_set_direction(BOARD_LCD_BL_GPIO, GPIO_MODE_OUTPUT);
+    err = bl_release_timer();
+    if (err == ESP_OK) err = gpio_reset_pin(BOARD_LCD_BL_GPIO);
+    if (err != ESP_OK) return err;
+    s_bl_gpio_ready = true;
+    // Set the output latch to off before enabling the driver.
+    err = gpio_set_level(BOARD_LCD_BL_GPIO, !BL_ON_LEVEL);
+    if (err == ESP_OK) err = gpio_set_direction(BOARD_LCD_BL_GPIO, GPIO_MODE_OUTPUT);
+    return err;
 }
 
-static void bl_apply(int percent)
+static esp_err_t bl_apply(int percent)
 {
-    if (BOARD_LCD_BL_GPIO < 0) return;
+    if (BOARD_LCD_BL_GPIO < 0) return ESP_OK;
     if (!s_bl_pwm) {
-#if CONFIG_BOARD_LCD_BL_ACTIVE_HIGH
-        gpio_set_level(BOARD_LCD_BL_GPIO, percent > 0);
-#else
-        gpio_set_level(BOARD_LCD_BL_GPIO, percent <= 0);
-#endif
-        return;
+        const bool on = percent > 0;
+        return gpio_set_level(BOARD_LCD_BL_GPIO, on ? BL_ON_LEVEL : !BL_ON_LEVEL);
     }
     // Perceived brightness is non-linear in light output: use a 2.2 gamma curve so the
     // slider steps look even. Keep one PWM step as the floor so 1% isn't off.
@@ -367,12 +417,71 @@ static void bl_apply(int percent)
         duty = (uint32_t)(level * BL_FULL + 0.5f);
         if (duty < 1) duty = 1;
     }
-    ledc_set_duty(BL_MODE, BL_CHANNEL, duty);
-    ledc_update_duty(BL_MODE, BL_CHANNEL);
+    esp_err_t err = ledc_set_duty(BL_MODE, BL_CHANNEL, duty);
+    return err == ESP_OK ? ledc_update_duty(BL_MODE, BL_CHANNEL) : err;
 }
+
+static esp_err_t bl_release(void)
+{
+    if (s_bl_pwm) {
+        const ledc_channel_config_t channel = { .speed_mode = BL_MODE, .channel = BL_CHANNEL, .deconfigure = true };
+        esp_err_t err = ledc_channel_config(&channel);
+        if (err != ESP_OK) return err;
+        s_bl_pwm = false;
+        s_bl_gpio_ready = true;
+    }
+    if (s_bl_gpio_ready) {
+        esp_err_t err = gpio_reset_pin(BOARD_LCD_BL_GPIO);
+        if (err != ESP_OK) return err;
+        s_bl_gpio_ready = false;
+    }
+    return bl_release_timer();
+}
+
+static esp_err_t release_init_resources(void)
+{
+    const esp_err_t bl_err = bl_release();
+    // The SPI I/O deletion also reaps completed transactions. Keep its callback and DMA
+    // storage alive if a transfer is still in flight when the bounded wait expires.
+    if (s_io && !wait_seq(s_queued)) return s_draw_error;
+    if (s_panel) {
+        esp_err_t err = esp_lcd_panel_del(s_panel);
+        if (err != ESP_OK) return err;
+        s_panel = NULL;
+    }
+    if (s_io) {
+        esp_err_t err = esp_lcd_panel_io_del(s_io);
+        if (err != ESP_OK) return err;
+        s_io = NULL;
+    }
+    for (int i = 0; i < 2; i++) {
+        free(s_bufs[i]);
+        s_bufs[i] = NULL;
+        s_buf_seq[i] = 0;
+    }
+    if (s_done) vSemaphoreDelete(s_done);
+    s_done = NULL;
+    s_queued = s_completed = 0;
+    s_cur = 0;
+    s_draw_error = ESP_OK;
+
+    if (s_bus_owned) {
+        esp_err_t err = spi_bus_free(LCD_HOST);
+        if (err != ESP_OK) return err;
+        s_bus_owned = false;
+    }
+    return bl_err;
+}
+
+static void draw_rect(int64_t x, int64_t y, int w, int h, uint16_t color);
 
 esp_err_t lcd_init(void)
 {
+    if (s_ready) return ESP_OK;
+    if (s_bus_owned || s_bl_timer_ready || s_bl_gpio_ready) {
+        const esp_err_t err = release_init_resources();
+        if (err != ESP_OK) return err;
+    }
     const spi_bus_config_t bus = {
         .sclk_io_num = BOARD_LCD_SCLK_GPIO,
         .mosi_io_num = BOARD_LCD_MOSI_GPIO,
@@ -386,13 +495,19 @@ esp_err_t lcd_init(void)
         ESP_LOGE(TAG, "SPI bus init failed: %s", esp_err_to_name(err));
         return err;
     }
+    s_bus_owned = true;
 
-    s_done = xSemaphoreCreateCounting(1024, 0);
+    s_done = xSemaphoreCreateCounting(QUEUE_DEPTH, 0);
+    if (!s_done) {
+        err = ESP_ERR_NO_MEM;
+        goto failed;
+    }
     for (int i = 0; i < 2; i++) {
         s_bufs[i] = heap_caps_malloc(BUF_PIXELS * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    }
-    if (!s_done || !s_bufs[0] || !s_bufs[1]) {
-        return ESP_ERR_NO_MEM;
+        if (!s_bufs[i]) {
+            err = ESP_ERR_NO_MEM;
+            goto failed;
+        }
     }
 
     const esp_lcd_panel_io_spi_config_t io_cfg = {
@@ -406,9 +521,7 @@ esp_err_t lcd_init(void)
         .on_color_trans_done = on_trans_done,
     };
     err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &io_cfg, &s_io);
-    if (err != ESP_OK) {
-        return err;
-    }
+    if (err != ESP_OK) goto failed;
 
     const esp_lcd_panel_dev_config_t panel_cfg = {
         .reset_gpio_num = BOARD_LCD_RST_GPIO,
@@ -431,65 +544,82 @@ esp_err_t lcd_init(void)
     // Landscape, matching Freenove's TFT_eSPI setRotation(1).
     if (err == ESP_OK) err = esp_lcd_panel_swap_xy(s_panel, true);
     if (err == ESP_OK) err = esp_lcd_panel_mirror(s_panel, false, false);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "ILI9341 init failed: %s", esp_err_to_name(err));
-        return err;
-    }
+    if (err != ESP_OK) goto failed;
 
     s_columns.start = -1;
     s_rows.start = -1;
-    lcd_fill(LCD_BLACK);  // clear RAM garbage before the panel and backlight come on
-    err = lcd_flush();
-    if (err != ESP_OK) return err;
+    draw_rect(0, 0, LCD_W, LCD_H, LCD_BLACK);
+    if (s_draw_error != ESP_OK || !wait_seq(s_queued)) {
+        err = s_draw_error;
+        goto failed;
+    }
     err = esp_lcd_panel_disp_on_off(s_panel, true);
-    if (err != ESP_OK) return err;
+    if (err == ESP_OK) err = bl_init();
+    if (err == ESP_OK) err = bl_apply(s_brightness);
+    if (err != ESP_OK) goto failed;
 
-    bl_init();
-    lcd_backlight(true);
-
+    s_bl_on = true;
+    s_gamma = 0;
+    s_ready = true;
     ESP_LOGI(TAG, "ILI9341 %dx%d ready, SPI %d MHz, %s init", LCD_W, LCD_H, BOARD_LCD_SPI_HZ / 1000000,
              LCD_ALT_INIT ? "alternative (Freenove)" : "default");
     return ESP_OK;
+
+failed:
+    ESP_LOGE(TAG, "LCD init failed: %s", esp_err_to_name(err));
+    const esp_err_t cleanup_err = release_init_resources();
+    if (cleanup_err != ESP_OK) ESP_LOGE(TAG, "LCD init cleanup failed: %s", esp_err_to_name(cleanup_err));
+    return err;
 }
 
 int lcd_width(void)  { return LCD_W; }
 int lcd_height(void) { return LCD_H; }
 
-void lcd_backlight(bool on)
+esp_err_t lcd_backlight(bool on)
 {
-    s_bl_on = on;
-    bl_apply(on ? s_brightness : 0);
+    if (!s_ready) return ESP_ERR_INVALID_STATE;
+    const esp_err_t err = bl_apply(on ? s_brightness : 0);
+    if (err == ESP_OK) s_bl_on = on;
+    return err;
 }
 
-void lcd_set_brightness(int percent)
+esp_err_t lcd_set_brightness(int percent)
 {
+    if (!s_ready) return ESP_ERR_INVALID_STATE;
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
-    s_brightness = percent;
-    s_bl_on = percent > 0;
-    bl_apply(percent);
+    const esp_err_t err = bl_apply(percent);
+    if (err == ESP_OK) {
+        s_brightness = percent;
+        s_bl_on = percent > 0;
+    }
+    return err;
 }
 
-int lcd_get_brightness(void) { return s_bl_on ? s_brightness : 0; }
-
-void lcd_rect(int x, int y, int w, int h, uint16_t color)
+int lcd_get_brightness(void)
 {
-    // Clip to the screen.
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > LCD_W) w = LCD_W - x;
-    if (y + h > LCD_H) h = LCD_H - y;
-    if (w <= 0 || h <= 0 || s_draw_error != ESP_OK) {
-        return;
-    }
+    if (!s_bl_on || s_brightness == 0) return 0;
+    return s_bl_gpio_ready ? 100 : s_brightness;
+}
+
+static void draw_rect(int64_t x, int64_t y, int w, int h, uint16_t color)
+{
+    if (w <= 0 || h <= 0 || s_draw_error != ESP_OK || x >= LCD_W || y >= LCD_H ||
+        x + w <= 0 || y + h <= 0) return;
+    const int left = x < 0 ? 0 : (int)x;
+    const int top = y < 0 ? 0 : (int)y;
+    const int right = x + w > LCD_W ? LCD_W : (int)(x + w);
+    const int bottom = y + h > LCD_H ? LCD_H : (int)(y + h);
+    w = right - left;
+    h = bottom - top;
     uint16_t pixel = swap16(color);
     if (s_frame) {
-        if (!mark_dirty((lcd_region_t){ x, y, x + w, y + h })) return;
+        if (!mark_dirty((lcd_region_t){ left, top, right, bottom })) return;
         if (w == LCD_W) {
-            fill16(&s_frame[y * LCD_W], pixel, w * h);
+            fill16(&s_frame[top * LCD_W], pixel, w * h);
         } else {
-            for (int row = y; row < y + h; row++) {
-                uint16_t *dst = &s_frame[row * LCD_W + x];
+            for (int row = top; row < bottom; row++) {
+                uint16_t *dst = &s_frame[row * LCD_W + left];
                 for (int col = 0; col < w; col++) dst[col] = pixel;
             }
         }
@@ -501,10 +631,15 @@ void lcd_rect(int x, int y, int w, int h, uint16_t color)
     if (!buf) return;
     fill16(buf, pixel, w * lines);
     // The buffer holds one solid color, so every chunk reuses it without waiting.
-    if (!begin(x, y, w, h)) return;
+    if (!begin(left, top, w, h)) return;
     for (int left = h; left > 0; left -= lines) {
         if (!send(w * (left < lines ? left : lines))) return;
     }
+}
+
+void lcd_rect(int x, int y, int w, int h, uint16_t color)
+{
+    if (s_ready) draw_rect(x, y, w, h, color);
 }
 
 void lcd_fill(uint16_t color)
@@ -514,7 +649,7 @@ void lcd_fill(uint16_t color)
 
 esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes)
 {
-    if (!s_panel) return ESP_ERR_INVALID_STATE;
+    if (!s_ready) return ESP_ERR_INVALID_STATE;
     if (s_draw_error != ESP_OK) return s_draw_error;
     if (!pixels || size_bytes != LCD_W * LCD_H * sizeof(*pixels)) return ESP_ERR_INVALID_ARG;
 
@@ -522,7 +657,8 @@ esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes)
     if (s_frame) {
         frame_lock();
         memcpy(s_frame, pixels, size_bytes);
-        s_dirty = screen;
+        s_dirty[0] = screen;
+        s_dirty_count = 1;
     } else {
         present_region(screen, pixels, LCD_W);
     }
@@ -531,10 +667,15 @@ esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes)
 
 void lcd_frame(int x, int y, int w, int h, int t, uint16_t color)
 {
-    lcd_rect(x, y, w, t, color);
-    lcd_rect(x, y + h - t, w, t, color);
-    lcd_rect(x, y + t, t, h - 2 * t, color);
-    lcd_rect(x + w - t, y + t, t, h - 2 * t, color);
+    if (!s_ready || w <= 0 || h <= 0 || t <= 0) return;
+    if (t >= w - t || t >= h - t) {
+        draw_rect(x, y, w, h, color);
+        return;
+    }
+    draw_rect(x, y, w, t, color);
+    draw_rect(x, (int64_t)y + h - t, w, t, color);
+    draw_rect(x, (int64_t)y + t, t, h - 2 * t, color);
+    draw_rect((int64_t)x + w - t, (int64_t)y + t, t, h - 2 * t, color);
 }
 
 static int text_scale(int scale)
@@ -582,7 +723,7 @@ int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg)
     const int cw = FONT5X7_ADVANCE * scale, ch = FONT5X7_H * scale;
     const int64_t end = (int64_t)x + (int64_t)strlen(s) * cw;
     const int next_x = end > INT_MAX ? INT_MAX : (int)end;
-    if (s_draw_error != ESP_OK || !*s || x >= LCD_W || end <= 0 || y >= LCD_H || y <= -ch) {
+    if (!s_ready || s_draw_error != ESP_OK || !*s || x >= LCD_W || end <= 0 || y >= LCD_H || y <= -ch) {
         return next_x;
     }
 
@@ -635,7 +776,7 @@ static void draw_rows(int x, int y, int w, int h, row_fn_t fn, void *ctx)
 {
     const int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
     const int x1 = x + w > LCD_W ? LCD_W : x + w, y1 = y + h > LCD_H ? LCD_H : y + h;
-    if (x0 >= x1 || y0 >= y1 || s_draw_error != ESP_OK) return;
+    if (!s_ready || x0 >= x1 || y0 >= y1 || s_draw_error != ESP_OK) return;
     const int width = x1 - x0;
     if (s_frame) {
         if (!mark_dirty((lcd_region_t){ x0, y0, x1, y1 })) return;
@@ -719,15 +860,15 @@ static void text_row(uint16_t *dst, int y, int x0, int x1, bool have_pixels, voi
     const int line_y = y - c->y;
     const int n = x1 - x0;
     for (int i = 0; i < n; i++) dst[i] = c->pal[0];
-    int pen = c->x;
-    for (const char *p = c->s; *p && pen < x1; p++) {
+    int64_t pen = c->x;
+    for (const char *p = c->s; *p && pen + INT8_MIN < x1; p++) {
         const font_glyph_t *g = font_glyph(c->f, *p);
-        const int gx = pen + g->x_ofs;
+        const int64_t gx = pen + g->x_ofs;
         const int r = line_y - g->y_ofs;
         pen += g->advance;
         if (r < 0 || r >= g->h || gx >= x1 || gx + g->w <= x0) continue;
-        const int from = gx < x0 ? x0 - gx : 0;
-        const int to = gx + g->w > x1 ? x1 - gx : g->w;
+        const int from = gx < x0 ? (int)(x0 - gx) : 0;
+        const int to = gx + g->w > x1 ? (int)(x1 - gx) : g->w;
         const uint8_t *bits = c->f->bitmap + g->offset;
         int index = r * g->w + from;
         for (int px = from; px < to; px++, index++) {
@@ -739,24 +880,37 @@ static void text_row(uint16_t *dst, int y, int x0, int x1, bool have_pixels, voi
 
 int lcd_text_font_width(const char *s, const font_t *f)
 {
-    int width = 0;
+    int64_t width = 0;
     for (; *s; s++) width += font_glyph(f, *s)->advance;
-    return width;
+    return width > INT_MAX ? INT_MAX : (int)width;
 }
 
 int lcd_font_height(const font_t *f) { return f->height; }
 
 int lcd_text_font(int x, int y, const char *s, const font_t *f, uint16_t fg, uint16_t bg)
 {
-    const int width = lcd_text_font_width(s, f);
-    if (width > 0) {
+    int64_t pen = x, left = x, right = x;
+    for (const char *p = s; *p; p++) {
+        const font_glyph_t *g = font_glyph(f, *p);
+        if (g->w && g->h) {
+            const int64_t ink_left = pen + g->x_ofs;
+            const int64_t ink_right = ink_left + g->w;
+            if (ink_left < left) left = ink_left;
+            if (ink_right > right) right = ink_right;
+        }
+        pen += g->advance;
+    }
+    if (pen > right) right = pen;
+    if (left < 0) left = 0;
+    if (right > LCD_W) right = LCD_W;
+    if (left < right) {
         text_ctx_t c = { .s = s, .f = f, .x = x, .y = y };
         for (int a = 0; a < 16; a++) {
             c.pal[a] = swap16(blend565(fg, bg, (unsigned)(a * 32 + 7) / 15));
         }
-        draw_rows(x, y, width, f->height, text_row, &c);
+        draw_rows((int)left, y, (int)(right - left), f->height, text_row, &c);
     }
-    return x + width;
+    return pen > INT_MAX ? INT_MAX : (int)pen;
 }
 
 typedef struct { int x, y, w, h, r, t; uint16_t color, bg; } round_ctx_t;
@@ -936,21 +1090,34 @@ static const struct { const char *name; uint8_t pos[15], neg[15]; } s_gammas[] =
       { 0x0F, 0x31, 0x2B, 0x0C, 0x0E, 0x08, 0x4E, 0xF1, 0x37, 0x07, 0x10, 0x03, 0x0E, 0x09, 0x00 },
       { 0x00, 0x0E, 0x14, 0x03, 0x11, 0x07, 0x31, 0xC1, 0x48, 0x08, 0x0F, 0x0C, 0x31, 0x36, 0x0F } },
 };
-static int s_gamma;   // the init sequence loads curve 0 (Espressif)
-
 int lcd_gamma_count(void) { return sizeof(s_gammas) / sizeof(s_gammas[0]); }
-const char *lcd_gamma_name(int curve) { return curve >= 0 && curve < lcd_gamma_count() ? s_gammas[curve].name : "?"; }
+const char *lcd_gamma_name(int curve) { return curve >= 0 && curve < lcd_gamma_count() ? s_gammas[curve].name : "Unknown"; }
 int lcd_get_gamma(void) { return s_gamma; }
+
+static esp_err_t write_gamma(int curve)
+{
+    esp_err_t err = esp_lcd_panel_io_tx_param(s_io, 0x26, (uint8_t[]){ 0x01 }, 1);
+    if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(s_io, 0xE0, s_gammas[curve].pos, 15);
+    if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(s_io, 0xE1, s_gammas[curve].neg, 15);
+    return err;
+}
 
 esp_err_t lcd_set_gamma(int curve)
 {
-    if (!s_panel) return ESP_ERR_INVALID_STATE;
+    if (!s_ready) return ESP_ERR_INVALID_STATE;
     if (curve < 0 || curve >= lcd_gamma_count()) return ESP_ERR_INVALID_ARG;
     esp_err_t err = lcd_flush();
-    if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(s_io, 0x26, (uint8_t[]){ 0x01 }, 1);
-    if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(s_io, 0xE0, s_gammas[curve].pos, 15);
-    if (err == ESP_OK) err = esp_lcd_panel_io_tx_param(s_io, 0xE1, s_gammas[curve].neg, 15);
-    if (err == ESP_OK) s_gamma = curve;
+    if (err != ESP_OK) return err;
+    err = write_gamma(curve);
+    if (err == ESP_OK) {
+        s_gamma = curve;
+    } else if (s_gamma != LCD_GAMMA_UNKNOWN) {
+        const esp_err_t restore = write_gamma(s_gamma);
+        if (restore != ESP_OK) {
+            s_gamma = LCD_GAMMA_UNKNOWN;
+            ESP_LOGW(TAG, "Could not restore panel gamma: %s", esp_err_to_name(restore));
+        }
+    }
     return err;
 }
 
@@ -963,7 +1130,7 @@ esp_err_t lcd_init(void)
 }
 int lcd_width(void) { return 0; }
 int lcd_height(void) { return 0; }
-void lcd_backlight(bool on) {}
+esp_err_t lcd_backlight(bool on) { return ESP_ERR_NOT_SUPPORTED; }
 void lcd_fill(uint16_t color) {}
 esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes) { return ESP_ERR_NOT_SUPPORTED; }
 void lcd_rect(int x, int y, int w, int h, uint16_t color) {}
@@ -974,7 +1141,7 @@ esp_err_t lcd_enable_framebuffer(void) { return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms) { return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t lcd_flush(void) { return ESP_ERR_NOT_SUPPORTED; }
 uint32_t lcd_window_count(void) { return 0; }
-void lcd_set_brightness(int percent) {}
+esp_err_t lcd_set_brightness(int percent) { return ESP_ERR_NOT_SUPPORTED; }
 int lcd_get_brightness(void) { return 0; }
 void lcd_bitmap(int x, int y, int w, int h, const uint16_t *pixels) {}
 void lcd_bitmap1(int x, int y, int w, int h, const uint8_t *bits, uint16_t fg, int bg) {}
@@ -986,8 +1153,8 @@ void lcd_round_frame(int x, int y, int w, int h, int r, int thick, uint16_t colo
 void lcd_round_box(int x, int y, int w, int h, int r, int thick, uint16_t border, uint16_t fill, uint16_t bg) {}
 void lcd_round_layers(int x, int y, int w, int h, uint16_t bg, const lcd_shape_t *shapes, int n) {}
 int lcd_gamma_count(void) { return 0; }
-const char *lcd_gamma_name(int curve) { return "?"; }
-int lcd_get_gamma(void) { return 0; }
+const char *lcd_gamma_name(int curve) { return "Unknown"; }
+int lcd_get_gamma(void) { return LCD_GAMMA_UNKNOWN; }
 esp_err_t lcd_set_gamma(int curve) { return ESP_ERR_NOT_SUPPORTED; }
 
 #endif

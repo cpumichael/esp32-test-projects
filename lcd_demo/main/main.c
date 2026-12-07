@@ -699,10 +699,25 @@ static bool slider_sweep(void)
 
 #define LONG_PRESS_MS 800
 
+static bool slider_set_brightness(int percent, int *shown)
+{
+    const esp_err_t err = lcd_set_brightness(percent);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Backlight brightness failed: %s", esp_err_to_name(err));
+        return true;
+    }
+    const int applied = slider_percent();
+    if (applied == *shown) return true;
+    draw_slider(applied, *shown);
+    *shown = applied;
+    return flush_display();
+}
+
 // Drag the slider while the finger stays down. Holding still for LONG_PRESS_MS runs the sweep.
 static bool slider_drag(int x)
 {
-    int shown = lcd_get_brightness();
+    int shown = slider_percent();
+    int attempted = lcd_get_brightness();
     const int start_x = x;
     const int64_t start_us = esp_timer_get_time();
     bool moved = false;
@@ -724,11 +739,9 @@ static bool slider_drag(int x)
         int percent = SLIDER_MIN + (x - SLIDER_X) * (100 - SLIDER_MIN) / SLIDER_W;
         if (percent < SLIDER_MIN) percent = SLIDER_MIN;
         if (percent > 100) percent = 100;
-        if (percent != shown) {
-            lcd_set_brightness(percent);
-            draw_slider(percent, shown < SLIDER_MIN ? SLIDER_MIN : shown);
-            if (!flush_display()) return false;
-            shown = percent;
+        if (percent != attempted) {
+            attempted = percent;
+            if (!slider_set_brightness(percent, &shown)) return false;
         }
         delay_ms(POLL_MS);
     } while ((touch = poll_gesture(&x, &y, NULL, NULL)) == TOUCH_DOWN);
@@ -738,12 +751,9 @@ static bool slider_drag(int x)
         int percent = SLIDER_MIN + (start_x - SLIDER_X) * (100 - SLIDER_MIN) / SLIDER_W;
         if (percent < SLIDER_MIN) percent = SLIDER_MIN;
         if (percent > 100) percent = 100;
-        lcd_set_brightness(percent);
-        draw_slider(percent, shown < SLIDER_MIN ? SLIDER_MIN : shown);
-        if (!flush_display()) return false;
-        shown = percent;
+        if (!slider_set_brightness(percent, &shown)) return false;
     }
-    ESP_LOGI(TAG, "Brightness %d%%", shown);
+    ESP_LOGI(TAG, "Brightness %d%%", lcd_get_brightness());
     return true;
 }
 

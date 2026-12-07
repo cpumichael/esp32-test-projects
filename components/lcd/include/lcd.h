@@ -39,8 +39,9 @@ int lcd_height(void);   // 240
 
 // Backlight: PWM on boards with a backlight pin. Brightness 0..100 follows a perceptual
 // curve; lcd_backlight(false/true) turns it off and back to the last brightness.
-void lcd_backlight(bool on);
-void lcd_set_brightness(int percent);
+// The GPIO fallback reports 0 or 100. A failed write leaves the reported brightness unchanged.
+esp_err_t lcd_backlight(bool on);
+esp_err_t lcd_set_brightness(int percent);
 int lcd_get_brightness(void);
 
 void lcd_fill(uint16_t color);
@@ -57,8 +58,8 @@ int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg);
 int lcd_text_width(const char *s, int scale);
 
 // Anti-aliased proportional text (font.h: font_atkinson12/14/16/24, font_atkinson_bold12/16/24/40). Fills the
-// text box (width x lcd_font_height) with bg and blends the glyph edges into it.
-// y is the top of the line. Returns the x after the text.
+// text box with bg and includes glyph ink that extends beyond either end of the pen advance.
+// y is the top of the line. Returns the next pen x. lcd_text_font_width returns pen advance.
 int lcd_text_font(int x, int y, const char *s, const font_t *f, uint16_t fg, uint16_t bg);
 int lcd_text_font_width(const char *s, const font_t *f);
 int lcd_font_height(const font_t *f);
@@ -93,13 +94,15 @@ esp_err_t lcd_enable_framebuffer(void);
 // Copy the current screen (RGB565, normal byte order, 320x240) into dst. Waits up to
 // timeout_ms for the drawing task to finish its current update (its next lcd_flush()),
 // so a half-drawn widget is never captured. Safe to call from another task. Needs the
-// framebuffer: ESP_ERR_INVALID_STATE without it, ESP_ERR_TIMEOUT if the update overruns the wait.
+// framebuffer and a successful first flush. Returns ESP_ERR_INVALID_STATE before then,
+// ESP_ERR_TIMEOUT if the wait expires, or the latched display error if presentation failed.
 esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms);
 
 // Present changed framebuffer regions, wait for DMA, and return any latched transfer error.
 esp_err_t lcd_flush(void);
 
 // Panel gamma curves: 0 Espressif (loaded at init), 1 Freenove, 2 Adafruit.
+#define LCD_GAMMA_UNKNOWN (-1)
 int lcd_gamma_count(void);
 const char *lcd_gamma_name(int curve);
 int lcd_get_gamma(void);
