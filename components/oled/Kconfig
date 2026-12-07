@@ -17,10 +17,15 @@ menu "OLED display"
 
     config OLED_WIDTH
         int "Width in pixels"
+        range 1 128
         default 128
 
     config OLED_HEIGHT
         int "Height in pixels (64 or 32)"
+        range 32 64
         default 64
+        help
+            Use 32 for a 128x32 panel or 64 for a 128x64 panel.
+            The driver rejects intermediate heights at compile time.
 
 endmenu
