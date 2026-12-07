@@ -117,10 +117,10 @@ menu "Board"
             int "LCD SPI clock (Hz)"
             default 40000000
         config BOARD_LCD_BGR
-            bool "Panel colour order is BGR"
+            bool "Panel color order is BGR"
             default n
         config BOARD_LCD_INVERT
-            bool "Invert panel colours"
+            bool "Invert panel colors"
             default n
         config BOARD_LCD_ILI9341_ALT_INIT
             bool "Use the alternative ILI9341 init sequence (TFT_eSPI ILI9341_2, Freenove CYD panels)"

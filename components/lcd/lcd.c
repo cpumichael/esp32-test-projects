@@ -37,7 +37,7 @@ static const char *TAG = "lcd";
 #define ILI9341_RAMWR  0x2C
 
 // Drawing streams pixels into a window: changed CASET/RASET ranges and one RAMWR, then
-// colour transfers with no command (lcd_cmd = -1). esp_lcd queues those without waiting,
+// color transfers with no command (lcd_cmd = -1). esp_lcd queues those without waiting,
 // so the chunks go out back to back. Two DMA buffers let the CPU render the next band
 // while the previous one is being sent. Transfers complete in order, so a buffer is free
 // once the completion count reaches the sequence number of its last transfer.
@@ -46,10 +46,10 @@ static esp_lcd_panel_io_handle_t s_io;
 static uint16_t *s_bufs[2];             // DMA buffers, RGB565 byte-swapped for SPI
 static uint32_t s_buf_seq[2];           // s_queued after the last transfer from each buffer
 static int s_cur;                       // buffer used last
-static uint32_t s_queued;               // colour transfers queued
+static uint32_t s_queued;               // color transfers queued
 static uint32_t s_completed;            // completions consumed from s_done
 static bool s_first;                    // next transfer starts the window (sends RAMWR)
-static SemaphoreHandle_t s_done;        // counting: given once per completed colour transfer
+static SemaphoreHandle_t s_done;        // counting: given once per completed color transfer
 static esp_err_t s_draw_error;
 static uint32_t s_window_count;
 static uint16_t *s_frame;
@@ -496,7 +496,7 @@ void lcd_rect(int x, int y, int w, int h, uint16_t color)
     uint16_t *buf = next_buf();
     if (!buf) return;
     fill16(buf, pixel, w * lines);
-    // The buffer holds one solid colour, so every chunk reuses it without waiting.
+    // The buffer holds one solid color, so every chunk reuses it without waiting.
     if (!begin(x, y, w, h)) return;
     for (int left = h; left > 0; left -= lines) {
         if (!send(w * (left < lines ? left : lines))) return;
@@ -656,7 +656,7 @@ static void draw_rows(int x, int y, int w, int h, row_fn_t fn, void *ctx)
     }
 }
 
-// Blend two RGB565 colours (normal order); alpha 0..32 (32 = all fg).
+// Blend two RGB565 colors (normal order); alpha 0..32 (32 = all fg).
 static inline uint16_t blend565(uint16_t fg, uint16_t bg, unsigned alpha)
 {
     uint32_t f = (fg | ((uint32_t)fg << 16)) & 0x07E0F81F;

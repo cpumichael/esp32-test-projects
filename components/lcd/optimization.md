@@ -22,12 +22,12 @@ Filling a 6,400-pixel buffer takes the CPU a few microseconds, while sending it 
 ## What changed and why
 
 1. **One window per draw, then stream the chunks.**
-   - Before, each 20-line chunk went through `esp_lcd_panel_draw_bitmap()`. That sends CASET, RASET and RAMWR as blocking "polling" SPI transfers, and esp_lcd first waits for every queued colour transfer to finish (`esp_lcd_panel_io_spi.c`, `panel_io_spi_tx_param`). So each chunk waited for the previous one, with a gap in between.
+   - Before, each 20-line chunk went through `esp_lcd_panel_draw_bitmap()`. That sends CASET, RASET and RAMWR as blocking "polling" SPI transfers, and esp_lcd first waits for every queued color transfer to finish (`esp_lcd_panel_io_spi.c`, `panel_io_spi_tx_param`). So each chunk waited for the previous one, with a gap in between.
    - Now each draw sets the window once with `esp_lcd_panel_io_tx_param()` (CASET, RASET), then sends `esp_lcd_panel_io_tx_color(io, RAMWR, ...)` for the first chunk and `tx_color(io, -1, ...)` for the rest.
    - With `lcd_cmd = -1` there's no command phase and no wait, so esp_lcd queues the chunks and they go out back to back. The ILI9341 keeps writing to memory until it receives a new command.
 2. **Two DMA buffers (2 × 12.8 KB).**
    - Text is drawn into one buffer while the other is being sent.
-   - Transfers complete in order. A counting semaphore is given once per completed colour transfer, and each buffer remembers the sequence number of its last transfer. A buffer is free once the completion count reaches that number (`wait_seq`, `next_buf`).
+   - Transfers complete in order. A counting semaphore is given once per completed color transfer, and each buffer remembers the sequence number of its last transfer. A buffer is free once the completion count reaches that number (`wait_seq`, `next_buf`).
    - A solid `lcd_rect` fills a buffer once and queues every chunk from it without waiting.
 3. **Drawing calls no longer wait for the DMA.**
    - `lcd_rect`, `lcd_text` and the rest return once their pixels are queued. Drawing order stays the same, because everything goes through one SPI device queue.

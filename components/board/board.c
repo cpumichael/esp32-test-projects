@@ -10,7 +10,7 @@
 
 static const char *TAG = "board";
 
-// WS2812 "on" colour: dim white, so it isn't blinding up close.
+// WS2812 "on" color: dim white, so it isn't blinding up close.
 #define WS2812_LEVEL 24
 
 static bool s_led_ok;      // onboard LED initialised

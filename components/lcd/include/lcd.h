@@ -6,10 +6,10 @@
 #include "esp_err.h"
 #include "font.h"
 
-// Built-in ILI9341 colour LCD (boards with CONFIG_BOARD_LCD_ILI9341), landscape 320x240.
+// Built-in ILI9341 color LCD (boards with CONFIG_BOARD_LCD_ILI9341), landscape 320x240.
 // Drawing streams through two DMA buffers by default. Call the drawing API from one task.
 
-// RGB565 colour from 8-bit components.
+// RGB565 color from 8-bit components.
 #define LCD_RGB(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 #define LCD_BLACK   LCD_RGB(0, 0, 0)
 #define LCD_WHITE   LCD_RGB(255, 255, 255)
@@ -21,7 +21,7 @@
 #define LCD_MAGENTA LCD_RGB(255, 0, 255)
 #define LCD_GREY    LCD_RGB(128, 128, 128)
 
-// Mix two RGB565 colours: amount 0 = all a, 255 = all b. Handy for pressed/hover shades.
+// Mix two RGB565 colors: amount 0 = all a, 255 = all b. Handy for pressed/hover shades.
 static inline uint16_t lcd_mix(uint16_t a, uint16_t b, int amount)
 {
     uint32_t x = (a | ((uint32_t)a << 16)) & 0x07E0F81F;
