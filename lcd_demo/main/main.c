@@ -34,6 +34,16 @@ static void delay_ms(int ms)
     vTaskDelay(pdMS_TO_TICKS(ms));
 }
 
+// After a read error, ignore further down samples until the controller confirms release.
+static touch_state_t poll_gesture(int *x, int *y, int *raw_x, int *raw_y)
+{
+    static bool cancelled;
+    const touch_state_t state = touch_poll(x, y, raw_x, raw_y);
+    if (state == TOUCH_ERROR) cancelled = true;
+    if (state == TOUCH_UP) cancelled = false;
+    return cancelled ? TOUCH_ERROR : state;
+}
+
 static void center_text(int y, const char *s, int scale, uint16_t fg, uint16_t bg)
 {
     lcd_text((lcd_width() - lcd_text_width(s, scale)) / 2, y, s, scale, fg, bg);
@@ -645,6 +655,7 @@ static int track_press_hit(box_t draw, box_t hit, const char *label, int style, 
     draw_button(draw, label, style, true);
     if (!flush_display()) return -1;
     bool inside = true;
+    touch_state_t touch;
     do {
         inside = in_box(hit, x, y);
         if (inside != shown) {
@@ -653,12 +664,12 @@ static int track_press_hit(box_t draw, box_t hit, const char *label, int style, 
             if (!flush_display()) return -1;
         }
         delay_ms(POLL_MS);
-    } while (touch_read(&x, &y, NULL, NULL));
+    } while ((touch = poll_gesture(&x, &y, NULL, NULL)) == TOUCH_DOWN);
     if (shown) {
         draw_button(draw, label, style, false);
         if (!flush_display()) return -1;
     }
-    return inside ? 1 : 0;
+    return touch == TOUCH_UP && inside ? 1 : 0;
 }
 
 static int track_press(box_t b, const char *label, int style, int x, int y)
@@ -696,12 +707,16 @@ static bool slider_drag(int x)
     const int64_t start_us = esp_timer_get_time();
     bool moved = false;
     int y;
+    touch_state_t touch;
     do {
         if (!moved && abs(x - start_x) > TAP_SLOP_PX) moved = true;
         if (!moved) {
             if (esp_timer_get_time() - start_us >= LONG_PRESS_MS * 1000) {
-                while (touch_read(&x, &y, NULL, NULL)) delay_ms(POLL_MS);
-                return slider_sweep();
+                do {
+                    delay_ms(POLL_MS);
+                    touch = poll_gesture(&x, &y, NULL, NULL);
+                } while (touch == TOUCH_DOWN);
+                return touch == TOUCH_ERROR || slider_sweep();
             }
             delay_ms(POLL_MS);
             continue;
@@ -716,7 +731,8 @@ static bool slider_drag(int x)
             shown = percent;
         }
         delay_ms(POLL_MS);
-    } while (touch_read(&x, &y, NULL, NULL));
+    } while ((touch = poll_gesture(&x, &y, NULL, NULL)) == TOUCH_DOWN);
+    if (touch == TOUCH_ERROR) return true;
     if (!moved) {
         // A short tap jumps the knob to the finger.
         int percent = SLIDER_MIN + (start_x - SLIDER_X) * (100 - SLIDER_MIN) / SLIDER_W;
@@ -736,71 +752,96 @@ static bool slider_drag(int x)
 #define HOME_ROW_H  26
 #define HOME_ROWS   7
 
-static void draw_home_row(int i)
+static int s_home_page;
+static ha_entity_t s_home_rows[HOME_ROWS];
+static char s_home_footer[64];
+
+static void draw_home_row(int row, const ha_entity_t *e)
 {
-    ha_entity_t e;
-    if (!ha_entity_get(i, &e)) return;
-    const int y = HOME_ROW_Y + i * HOME_ROW_H;
+    const int y = HOME_ROW_Y + row * HOME_ROW_H;
     lcd_rect(0, y, lcd_width(), HOME_ROW_H - 1, T->bg);
     // Bold while a toggle is pending, regular again once Home Assistant responds.
-    const font_t *nf = e.pending ? &font_atkinson_bold16 : &font_atkinson16;
-    lcd_text_font(12, y + 4, e.name, nf, T->text, T->bg);
+    const font_t *nf = e->pending ? &font_atkinson_bold16 : &font_atkinson16;
+    lcd_text_font(12, y + 4, e->name, nf, T->text, T->bg);
     // Entities with light controls open a page when the row (not the pill) is tapped.
-    if (e.controls) lcd_text_font(12 + lcd_text_font_width(e.name, nf) + 8, y + 4, ">", nf, T->accent, T->bg);
-    if (ha_type_switchable(e.type)) {
+    if (e->controls) lcd_text_font(12 + lcd_text_font_width(e->name, nf) + 8, y + 4, ">", nf, T->accent, T->bg);
+    if (ha_type_switchable(e->type)) {
         // A small pill shows on/off; the value (if any) sits to its left.
         const int pw = 36, ph = 18, px = lcd_width() - 12 - pw, py = y + 4;
         const lcd_shape_t pill[] = {
-            { px, py, pw, ph, ph / 2, e.valid && e.on ? T->accent : T->track },
-            { e.valid && e.on ? px + pw - ph + 2 : px + 2, py + 2, ph - 4, ph - 4, (ph - 4) / 2,
-              e.valid && e.on ? LCD_WHITE : T->dim },
+            { px, py, pw, ph, ph / 2, e->valid && e->on ? T->accent : T->track },
+            { e->valid && e->on ? px + pw - ph + 2 : px + 2, py + 2, ph - 4, ph - 4, (ph - 4) / 2,
+              e->valid && e->on ? LCD_WHITE : T->dim },
         };
         lcd_round_layers(px, py, pw, ph, T->bg, pill, 2);
         // While a toggle is pending the pill shows the expected state and the name is bold.
-        if (!e.pending && e.has_value && e.on) {
-            lcd_text_font(px - 8 - lcd_text_font_width(e.text, &font_atkinson14), y + 6, e.text,
+        if (!e->pending && e->has_value && e->on) {
+            lcd_text_font(px - 8 - lcd_text_font_width(e->text, &font_atkinson14), y + 6, e->text,
                           &font_atkinson14, T->dim, T->bg);
         }
     } else {
-        const uint16_t c = e.type == HA_BINARY_SENSOR && e.on ? T->accent : T->dim;
-        lcd_text_font(lcd_width() - 12 - lcd_text_font_width(e.text, &font_atkinson16), y + 4, e.text,
+        const uint16_t c = e->type == HA_BINARY_SENSOR && e->on ? T->accent : T->dim;
+        lcd_text_font(lcd_width() - 12 - lcd_text_font_width(e->text, &font_atkinson16), y + 4, e->text,
                       &font_atkinson16, c, T->bg);
     }
     lcd_rect(8, y + HOME_ROW_H - 1, lcd_width() - 16, 1, T->track);
 }
 
-static void draw_home_footer(void)
+static bool update_home(bool full, bool wifi)
 {
-    char msg[64];
+    const int count = ha_entity_count();
+    const int first = s_home_page * HOME_ROWS;
+    const int end = first + HOME_ROWS < count ? first + HOME_ROWS : count;
+    if (full) {
+        char right[40];
+        if (count > HOME_ROWS) snprintf(right, sizeof(right), "%d-%d / %d", first + 1, end, count);
+        else snprintf(right, sizeof(right), "%d entities", count);
+        lcd_fill(T->bg);
+        status_bar(count > HOME_ROWS ? "Home | Swipe up/down" : "Home", right);
+        if (count == 0) lcd_text_font(12, 40, "No entities in ha_entities.json", &font_atkinson16, T->dim, T->bg);
+    }
+
+    bool changed = full;
+    for (int i = first; i < end; i++) {
+        const int row = i - first;
+        ha_entity_t e;
+        if (!ha_entity_get(i, &e)) continue;
+        const ha_entity_t *prev = &s_home_rows[row];
+        const bool switchable = ha_type_switchable(e.type);
+        const bool show_value = !switchable || (!e.pending && e.has_value && e.on);
+        const bool showed_value = !switchable || (!prev->pending && prev->has_value && prev->on);
+        if (full || e.pending != prev->pending || (e.valid && e.on) != (prev->valid && prev->on) ||
+            show_value != showed_value || (show_value && strcmp(e.text, prev->text) != 0)) {
+            draw_home_row(row, &e);
+            changed = true;
+        }
+        s_home_rows[row] = e;
+    }
+
+    char msg[sizeof(s_home_footer)];
     if (!ha_configured()) {
         snprintf(msg, sizeof(msg), "Set CONFIG_HA_URL and CONFIG_HA_TOKEN in secrets.defaults");
-    } else if (!wifi_is_connected()) {
+    } else if (!wifi) {
         snprintf(msg, sizeof(msg), "Wi-Fi offline");
     } else if (!ha_connected()) {
         snprintf(msg, sizeof(msg), "Home Assistant offline | %s", wifi_ip_str());
     } else {
         snprintf(msg, sizeof(msg), "Tap a switch or light to toggle | %s", wifi_ip_str());
     }
-    lcd_rect(0, 222, lcd_width(), 18, T->bg);
-    lcd_text_font(12, 222, msg, &font_atkinson12, T->dim, T->bg);
-}
-
-static void show_home(void)
-{
-    char right[16];
-    snprintf(right, sizeof(right), "%d entities", ha_entity_count());
-    lcd_fill(T->bg);
-    status_bar("Home", right);
-    const int n = ha_entity_count() < HOME_ROWS ? ha_entity_count() : HOME_ROWS;
-    for (int i = 0; i < n; i++) draw_home_row(i);
-    if (n == 0) lcd_text_font(12, 40, "No entities in ha_entities.json", &font_atkinson16, T->dim, T->bg);
-    draw_home_footer();
+    if (full || strcmp(msg, s_home_footer) != 0) {
+        strcpy(s_home_footer, msg);
+        lcd_rect(0, 222, lcd_width(), 18, T->bg);
+        lcd_text_font(12, 222, msg, &font_atkinson12, T->dim, T->bg);
+        changed = true;
+    }
+    return changed;
 }
 
 static int home_row_at(int y)
 {
-    const int i = (y - HOME_ROW_Y) / HOME_ROW_H;
-    return y >= HOME_ROW_Y && i < HOME_ROWS && i < ha_entity_count() ? i : -1;
+    const int row = (y - HOME_ROW_Y) / HOME_ROW_H;
+    const int i = s_home_page * HOME_ROWS + row;
+    return y >= HOME_ROW_Y && row < HOME_ROWS && i < ha_entity_count() ? i : -1;
 }
 
 // ---- Light page: brightness, white temperature and color for entities with "controls".
@@ -822,12 +863,19 @@ typedef struct {
 } lp_slider_t;
 
 typedef struct {
-    int i;                       // entity
-    ha_entity_t e;
     int bri, kelvin;
     float hue, sat;
+} lp_values_t;
+
+typedef struct {
+    int i;
+    ha_entity_t e;
+    lp_values_t value, confirmed;
     int tab;                     // 0 white, 1 color
-    int64_t hold_until_us;       // keep local values over HA's until then (HA lags our changes)
+    int64_t hold_until_us;
+    uint8_t edits;               // locally displayed fields awaiting reconciliation
+    bool busy;
+    const char *message;
 } lp_state_t;
 
 #define LP_HOLD_US (3 * 1000 * 1000)
@@ -871,7 +919,7 @@ static uint16_t kelvin565(int k)
 
 static uint16_t grad_kelvin(int v) { return kelvin565(v); }
 static uint16_t grad_hue(int v)    { return hsv565((float)v, 1, 1); }
-static uint16_t grad_sat(int v)    { return hsv565(s_lp.hue, v / 100.0f, 1); }
+static uint16_t grad_sat(int v)    { return hsv565(s_lp.value.hue, v / 100.0f, 1); }
 
 static bool lp_has(int ctl) { return (s_lp.e.controls & ctl) != 0; }
 
@@ -900,19 +948,36 @@ static const int LP_PRESET_K[3] = { 2700, 4000, 6500 };
 #define LP_SWATCH_Y 222
 #define LP_SWATCH_R 13
 // Swatches set only the hue; saturation stays where it is, like brightness.
-static const float LP_SWATCH_HUES[8] = { 0, 30, 55, 120, 180, 230, 275, 320 };
+static const int LP_SWATCH_HUES[8] = { 0, 30, 55, 120, 180, 230, 275, 320 };
 static int lp_swatch_x(int k) { return 26 + k * 38; }
 
 static int lp_clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 static int lp_value_at(const lp_slider_t *s, int x)
 {
-    return lp_clamp(s->min + (x - s->x) * (s->max - s->min) / s->w, s->min, s->max);
+    const int offset = lp_clamp(x - s->x, 0, s->w);
+    return s->max > s->min ? s->min + (int)((int64_t)offset * (s->max - s->min) / s->w) : s->min;
+}
+
+typedef struct {
+    uint16_t colors[320];
+    int min, max, width, knob_x;
+    float hue;
+    bool painted;
+} lp_gradient_t;
+
+static lp_gradient_t s_lp_gradients[3];
+
+static void lp_invalidate_tracks(void)
+{
+    for (int i = 0; i < 3; i++) s_lp_gradients[i].painted = false;
 }
 
 static void lp_draw_slider(const lp_slider_t *s, int v)
 {
-    const int kx = s->x + (v - s->min) * s->w / (s->max - s->min);
+    v = lp_clamp(v, s->min, s->max);
+    const int range = s->max - s->min;
+    const int kx = s->x + (range > 0 ? (int)((int64_t)(v - s->min) * s->w / range) : 0);
     const int top = s->y - LP_KNOB_R - 1, h = 2 * LP_KNOB_R + 2;
     if (!s->grad) {
         const lcd_shape_t layers[] = {
@@ -923,17 +988,37 @@ static void lp_draw_slider(const lp_slider_t *s, int v)
         lcd_round_layers(s->x - LP_KNOB_R - 1, top, s->w + 2 * LP_KNOB_R + 2, h, T->bg, layers, 3);
         return;
     }
-    // Gradient track, then a ringed knob filled with the color under it. The knob's corners
-    // blend into the track in framebuffer mode (lcd_demo uses it whenever there is PSRAM).
-    static uint16_t row[320 * LP_TRACK_H];
-    for (int x = 0; x < s->w; x++) {
-        const uint16_t c = s->grad(s->min + x * (s->max - s->min) / s->w);
-        for (int y = 0; y < LP_TRACK_H; y++) row[y * s->w + x] = c;
+    lp_gradient_t *track = &s_lp_gradients[s->grad == grad_kelvin ? 0 : s->grad == grad_hue ? 1 : 2];
+    const float hue = s->grad == grad_sat ? s_lp.value.hue : 0;
+    const bool recalc = track->min != s->min || track->max != s->max || track->width != s->w ||
+                        track->hue != hue;
+    if (recalc) {
+        for (int x = 0; x < s->w; x++) track->colors[x] = s->grad(lp_value_at(s, s->x + x));
+        track->min = s->min;
+        track->max = s->max;
+        track->width = s->w;
+        track->hue = hue;
     }
-    lcd_rect(s->x - LP_KNOB_R - 1, top, s->w + 2 * LP_KNOB_R + 2, h, T->bg);
-    lcd_bitmap(s->x, s->y - LP_TRACK_H / 2, s->w, LP_TRACK_H, row);
-    lcd_round_box(kx - LP_KNOB_R, s->y - LP_KNOB_R, 2 * LP_KNOB_R, 2 * LP_KNOB_R, LP_KNOB_R, 3, T->text,
-                  s->grad(v), T->bg);
+
+    int left = s->x - LP_KNOB_R - 1, right = s->x + s->w + LP_KNOB_R + 1;
+    if (track->painted && !recalc) {
+        // Erase only the old knob and restore the gradient underneath it.
+        left = track->knob_x - LP_KNOB_R;
+        right = track->knob_x + LP_KNOB_R;
+    }
+    lcd_rect(left, top, right - left, h, T->bg);
+    const int from = left > s->x ? left : s->x;
+    const int to = right < s->x + s->w ? right : s->x + s->w;
+    const int width = to - from;
+    static uint16_t strip[320 * LP_TRACK_H];
+    for (int y = 0; y < LP_TRACK_H; y++) {
+        memcpy(&strip[y * width], &track->colors[from - s->x], width * sizeof(*strip));
+    }
+    lcd_bitmap(from, s->y - LP_TRACK_H / 2, width, LP_TRACK_H, strip);
+    lcd_round_box(kx - LP_KNOB_R, s->y - LP_KNOB_R, 2 * LP_KNOB_R, 2 * LP_KNOB_R, LP_KNOB_R, 3,
+                  T->text, s->grad(v), T->bg);
+    track->knob_x = kx;
+    track->painted = true;
 }
 
 // Label on the left and value on the right of a row.
@@ -950,13 +1035,13 @@ static void lp_label(int y, const char *label, const char *value)
 static uint16_t lp_color(void)
 {
     if (!s_lp.e.on) return T->track;
-    return s_lp.tab == 0 ? kelvin565(s_lp.kelvin) : hsv565(s_lp.hue, s_lp.sat / 100.0f, 1);
+    return s_lp.tab == 0 ? kelvin565(s_lp.value.kelvin) : hsv565(s_lp.value.hue, s_lp.value.sat / 100.0f, 1);
 }
 
 // Status bar: back arrow, name (bold while a command is outstanding), color dot, pill.
 static void lp_draw_title(void)
 {
-    const bool busy = ha_light_busy(s_lp.i) || s_lp.e.pending;
+    const bool busy = s_lp.busy || s_lp.e.pending;
     lcd_rect(0, 0, lcd_width(), 26, T->surface);
     const font_t *f = busy ? &font_atkinson_bold16 : &font_atkinson16;
     lcd_text_font(8, 4, "<", f, T->accent, T->surface);
@@ -976,30 +1061,31 @@ static void lp_draw_bri(void)
 {
     if (!lp_has(HA_CTL_BRIGHTNESS)) return;
     char v[8];
-    snprintf(v, sizeof(v), "%d %%", s_lp.bri);
+    snprintf(v, sizeof(v), "%d %%", s_lp.value.bri);
     lp_label(82, "Brightness", v);   // ends above the slider strip (y 100)
     const lp_slider_t s = lp_bri();
-    lp_draw_slider(&s, s_lp.bri);
+    lp_draw_slider(&s, s_lp.value.bri);
 }
 
 static void lp_draw_swatch(int k, bool pressed);
 
 static void lp_draw_tab_content(void)
 {
+    lp_invalidate_tracks();
     lcd_rect(0, 126, lcd_width(), lcd_height() - 126, T->bg);
     if (s_lp.tab == 0 && lp_has(HA_CTL_COLOR_TEMP)) {
         char v[16];
-        snprintf(v, sizeof(v), "%d K", s_lp.kelvin);
+        snprintf(v, sizeof(v), "%d K", s_lp.value.kelvin);
         lp_label(128, "White", v);
         const lp_slider_t s = lp_kel();
-        lp_draw_slider(&s, s_lp.kelvin);
+        lp_draw_slider(&s, s_lp.value.kelvin);
         for (int k = 0; k < 3; k++) draw_button(LP_PRESETS[k], LP_PRESET_NAMES[k], BTN_NEUTRAL, false);
     } else if (s_lp.tab == 1 && lp_has(HA_CTL_COLOR)) {
         lcd_text_font(12, 140, "Hue", &font_atkinson14, T->dim, T->bg);
         lcd_text_font(12, 176, "Sat", &font_atkinson14, T->dim, T->bg);
         const lp_slider_t h = lp_hue(), s = lp_sat();
-        lp_draw_slider(&h, (int)s_lp.hue);
-        lp_draw_slider(&s, (int)s_lp.sat);
+        lp_draw_slider(&h, (int)s_lp.value.hue);
+        lp_draw_slider(&s, (int)s_lp.value.sat);
         for (int k = 0; k < 8; k++) lp_draw_swatch(k, false);
     }
 }
@@ -1009,7 +1095,7 @@ static void lp_draw_swatch(int k, bool pressed)
     const int x = lp_swatch_x(k) - LP_SWATCH_R, y = LP_SWATCH_Y - LP_SWATCH_R, d = 2 * LP_SWATCH_R;
     // Drawn at the current saturation (what a tap gives), but at least 30 % so the hues stay
     // distinguishable when the light is nearly white.
-    const float sat = s_lp.sat < 30 ? 30 : s_lp.sat;
+    const float sat = s_lp.value.sat < 30 ? 30 : s_lp.value.sat;
     const uint16_t c = hsv565(LP_SWATCH_HUES[k], sat / 100.0f, 1);
     lcd_rect(x, y, d, d, T->bg);
     if (pressed) lcd_round_box(x, y, d, d, LP_SWATCH_R, 3, T->text, c, T->bg);   // ring while pressed
@@ -1023,91 +1109,171 @@ static void lp_draw_tabs(void)
     draw_button(LP_TAB_COLOR, "Color", s_lp.tab == 1 ? BTN_PRIMARY : BTN_NEUTRAL, false);
 }
 
+static void lp_draw_message(void)
+{
+    lcd_rect(0, 26, lcd_width(), 18, T->bg);
+    if (s_lp.message) lcd_text_font(12, 27, s_lp.message, &font_atkinson12, T->text, T->bg);
+}
+
 static void lp_draw_all(void)
 {
     lcd_fill(T->bg);
     lp_draw_title();
+    lp_draw_message();
     lp_draw_tabs();
     lp_draw_bri();
     lp_draw_tab_content();
 }
 
-// Take HA's values (all of them on open; later only those HA reports).
-static void lp_sync(bool first)
+static void lp_read_confirmed(void)
 {
-    ha_entity_get(s_lp.i, &s_lp.e);
     const ha_light_t *l = &s_lp.e.light;
-    if (first) {
-        s_lp.bri = 100;
-        s_lp.kelvin = (l->min_kelvin + l->max_kelvin) / 2;
-        s_lp.hue = 30;
-        s_lp.sat = 100;
-        s_lp.tab = lp_has(HA_CTL_COLOR_TEMP) ? 0 : 1;
-    }
-    if (l->has_brightness) s_lp.bri = l->brightness_pct;
-    if (l->has_kelvin) s_lp.kelvin = l->kelvin;
-    s_lp.kelvin = lp_clamp(s_lp.kelvin, l->min_kelvin, l->max_kelvin);
-    // Both tabs show the current light: HA reports hs_color in white mode too, and in color
-    // mode ha_core estimates the nearest white from xy_color.
+    if (l->has_brightness) s_lp.confirmed.bri = lp_clamp(l->brightness_pct, 1, 100);
+    if (l->has_kelvin) s_lp.confirmed.kelvin = l->kelvin;
+    s_lp.confirmed.kelvin = lp_clamp(s_lp.confirmed.kelvin, l->min_kelvin, l->max_kelvin);
     if (l->has_hs) {
-        s_lp.hue = l->hue;
-        s_lp.sat = l->sat;
+        s_lp.confirmed.hue = l->hue;
+        s_lp.confirmed.sat = l->sat;
     }
-    // The tabs are views: they follow the bulb's mode only when the page opens.
-    if (first && lp_tabs() && l->mode != HA_LIGHT_MODE_NONE) s_lp.tab = l->mode == HA_LIGHT_MODE_COLOR ? 1 : 0;
 }
 
-static void lp_send(uint8_t set)
+static void lp_draw_kelvin(void)
 {
-    s_lp.hold_until_us = esp_timer_get_time() + LP_HOLD_US;
-    ha_light_cmd_t c = { .set = set, .brightness_pct = s_lp.bri, .kelvin = s_lp.kelvin, .hue = s_lp.hue,
-                         .sat = s_lp.sat };
-    esp_err_t err = ha_light_set(s_lp.i, &c);
-    if (err != ESP_OK) ESP_LOGW(TAG, "Light %s: %s", s_lp.e.id, esp_err_to_name(err));
+    char v[16];
+    snprintf(v, sizeof(v), "%d K", s_lp.value.kelvin);
+    lp_label(128, "White", v);
+    const lp_slider_t s = lp_kel();
+    lp_draw_slider(&s, s_lp.value.kelvin);
 }
 
-// Drag a slider while the finger is down; a tap jumps to the finger. Sends as it moves.
-static bool lp_drag(const lp_slider_t *s, int *value, int x, uint8_t set, void (*redraw)(void))
+static bool lp_draw_changes(lp_values_t previous, bool range_changed)
+{
+    bool changed = false;
+    if (lp_has(HA_CTL_BRIGHTNESS) && s_lp.value.bri != previous.bri) {
+        lp_draw_bri();
+        changed = true;
+    }
+    if (s_lp.tab == 0 && lp_has(HA_CTL_COLOR_TEMP) &&
+        (range_changed || s_lp.value.kelvin != previous.kelvin)) {
+        lp_draw_kelvin();
+        changed = true;
+    }
+    if (s_lp.tab == 1 && lp_has(HA_CTL_COLOR)) {
+        const bool hue_changed = s_lp.value.hue != previous.hue;
+        const bool sat_changed = s_lp.value.sat != previous.sat;
+        if ((int)s_lp.value.hue != (int)previous.hue) {
+            const lp_slider_t h = lp_hue();
+            lp_draw_slider(&h, (int)s_lp.value.hue);
+        }
+        if (hue_changed || sat_changed) {
+            const lp_slider_t s = lp_sat();
+            lp_draw_slider(&s, (int)s_lp.value.sat);
+            changed = true;
+        }
+        if (sat_changed && (previous.sat > 30 || s_lp.value.sat > 30)) {
+            for (int k = 0; k < 8; k++) lp_draw_swatch(k, false);
+        }
+    }
+    return changed;
+}
+
+static bool lp_update(void)
+{
+    const lp_values_t previous = s_lp.value;
+    const int min_kelvin = s_lp.e.light.min_kelvin, max_kelvin = s_lp.e.light.max_kelvin;
+    const bool bold = s_lp.busy || s_lp.e.pending;
+    const bool on = s_lp.e.valid && s_lp.e.on;
+    const uint16_t color = lp_color();
+    const char *message = s_lp.message;
+
+    ha_entity_get(s_lp.i, &s_lp.e);
+    lp_read_confirmed();
+    const ha_light_status_t status = ha_light_status(s_lp.i);
+    s_lp.busy = status.busy;
+    if (!s_lp.busy) {
+        const uint8_t failed = s_lp.edits & status.failed;
+        if (failed & HA_LIGHT_SET_BRIGHTNESS) s_lp.value.bri = s_lp.confirmed.bri;
+        if (failed & HA_LIGHT_SET_KELVIN) s_lp.value.kelvin = s_lp.confirmed.kelvin;
+        if (failed & HA_LIGHT_SET_HS) {
+            s_lp.value.hue = s_lp.confirmed.hue;
+            s_lp.value.sat = s_lp.confirmed.sat;
+        }
+        if (failed) {
+            s_lp.message = "Home Assistant did not apply the light change";
+            s_lp.edits &= ~failed;
+        }
+        if (esp_timer_get_time() >= s_lp.hold_until_us) {
+            s_lp.value = s_lp.confirmed;
+            s_lp.hold_until_us = 0;
+            s_lp.edits = 0;
+        }
+    } else if (esp_timer_get_time() >= s_lp.hold_until_us) {
+        s_lp.hold_until_us = 0;   // the worker bumps the generation when it goes idle
+    }
+    s_lp.value.kelvin = lp_clamp(s_lp.value.kelvin, s_lp.e.light.min_kelvin, s_lp.e.light.max_kelvin);
+
+    bool changed = lp_draw_changes(previous, min_kelvin != s_lp.e.light.min_kelvin ||
+                                            max_kelvin != s_lp.e.light.max_kelvin);
+    if (bold != (s_lp.busy || s_lp.e.pending) || on != (s_lp.e.valid && s_lp.e.on) || color != lp_color()) {
+        lp_draw_title();
+        changed = true;
+    }
+    if (message != s_lp.message) {
+        lp_draw_message();
+        changed = true;
+    }
+    return changed;
+}
+
+typedef enum { LP_BRIGHTNESS, LP_KELVIN, LP_HUE, LP_SATURATION } lp_control_t;
+
+static void lp_edit(lp_control_t control, int value)
+{
+    const lp_values_t previous = s_lp.value;
+    lp_values_t next = previous;
+    const char *message = s_lp.message;
+    uint8_t set = HA_LIGHT_SET_HS;
+    switch (control) {
+    case LP_BRIGHTNESS: next.bri = value; set = HA_LIGHT_SET_BRIGHTNESS; break;
+    case LP_KELVIN:     next.kelvin = value; set = HA_LIGHT_SET_KELVIN; break;
+    case LP_HUE:        next.hue = value; break;
+    case LP_SATURATION: next.sat = value; break;
+    }
+    const ha_light_cmd_t cmd = {
+        .set = set, .brightness_pct = next.bri, .kelvin = next.kelvin, .hue = next.hue, .sat = next.sat,
+    };
+    const esp_err_t err = ha_light_set(s_lp.i, &cmd);
+    if (err == ESP_OK) {
+        s_lp.value = next;
+        if (set == HA_LIGHT_SET_KELVIN) s_lp.edits &= ~HA_LIGHT_SET_HS;
+        if (set == HA_LIGHT_SET_HS) s_lp.edits &= ~HA_LIGHT_SET_KELVIN;
+        s_lp.edits |= set;
+        s_lp.hold_until_us = esp_timer_get_time() + LP_HOLD_US;
+        s_lp.busy = true;
+        s_lp.message = NULL;
+        lp_draw_changes(previous, false);
+        lp_draw_title();
+    } else {
+        s_lp.message = err == ESP_ERR_INVALID_STATE ? "Home Assistant offline" : "Could not queue light change";
+        ESP_LOGW(TAG, "Light %s: %s", s_lp.e.id, esp_err_to_name(err));
+    }
+    if (message != s_lp.message) lp_draw_message();
+}
+
+// Send while dragging, and cancel further samples if the touch controller reports an error.
+static bool lp_drag(const lp_slider_t *s, lp_control_t control, int shown, int x)
 {
     int y;
     do {
         const int v = lp_value_at(s, x);
-        if (v != *value) {
-            *value = v;
-            redraw();
-            lp_draw_title();
+        if (v != shown) {
+            shown = v;
+            lp_edit(control, v);
             if (!flush_display()) return false;
-            lp_send(set);
         }
         delay_ms(POLL_MS);
-    } while (touch_read(&x, &y, NULL, NULL));
+    } while (poll_gesture(&x, &y, NULL, NULL) == TOUCH_DOWN);
     return true;
-}
-
-static int s_lp_int;   // int view of a float value while dragging
-
-static void lp_redraw_bri(void) { lp_draw_bri(); }
-static void lp_redraw_kel(void)
-{
-    char v[16];
-    snprintf(v, sizeof(v), "%d K", s_lp.kelvin);
-    lp_label(128, "White", v);
-    const lp_slider_t s = lp_kel();
-    lp_draw_slider(&s, s_lp.kelvin);
-}
-static void lp_redraw_hue(void)
-{
-    s_lp.hue = (float)s_lp_int;
-    const lp_slider_t h = lp_hue(), s = lp_sat();
-    lp_draw_slider(&h, (int)s_lp.hue);
-    lp_draw_slider(&s, (int)s_lp.sat);   // its gradient follows the hue
-}
-static void lp_redraw_sat(void)
-{
-    s_lp.sat = (float)s_lp_int;
-    const lp_slider_t s = lp_sat();
-    lp_draw_slider(&s, (int)s_lp.sat);
-    for (int k = 0; k < 8; k++) lp_draw_swatch(k, false);   // they preview the saturation
 }
 
 static bool lp_near(const lp_slider_t *s, int x, int y)
@@ -1119,11 +1285,13 @@ static bool lp_near(const lp_slider_t *s, int x, int y)
 static int lp_release(int sx, int sy, int *ex, int *ey)
 {
     int x = sx, y = sy, dx = 0, dy = 0;
+    touch_state_t touch;
     do {
         dx = x - sx;
         dy = y - sy;
         delay_ms(POLL_MS);
-    } while (touch_read(&x, &y, NULL, NULL));
+    } while ((touch = poll_gesture(&x, &y, NULL, NULL)) == TOUCH_DOWN);
+    if (touch == TOUCH_ERROR) return -1;
     *ex = sx + dx;
     *ey = sy + dy;
     return abs(dx) + abs(dy);
@@ -1132,55 +1300,46 @@ static int lp_release(int sx, int sy, int *ex, int *ey)
 // Modal light page for entity i. Returns false on a display error.
 static bool light_page(int i)
 {
+    uint32_t gen = ha_generation();
     memset(&s_lp, 0, sizeof(s_lp));
     s_lp.i = i;
-    lp_sync(true);
+    if (!ha_entity_get(i, &s_lp.e)) return true;
+    const ha_light_t *l = &s_lp.e.light;
+    s_lp.confirmed = (lp_values_t){ 100, l->min_kelvin + (l->max_kelvin - l->min_kelvin) / 2, 30, 100 };
+    lp_read_confirmed();
+    s_lp.value = s_lp.confirmed;
+    s_lp.tab = !lp_has(HA_CTL_COLOR_TEMP) || (lp_tabs() && l->mode == HA_LIGHT_MODE_COLOR);
+    s_lp.busy = ha_light_busy(i);
     ESP_LOGI(TAG, "Light page: %s", s_lp.e.id);
     lp_draw_all();
     if (!flush_display()) return false;
-    uint32_t gen = ha_generation();
     for (;;) {
         int x, y;
-        while (!touch_read(&x, &y, NULL, NULL)) {
+        while (poll_gesture(&x, &y, NULL, NULL) != TOUCH_DOWN) {
             delay_ms(POLL_MS);
-            // Re-check on a pushed change, and once when the hold runs out.
+            const uint32_t current_gen = ha_generation();
             const bool expired = s_lp.hold_until_us && esp_timer_get_time() >= s_lp.hold_until_us;
-            if (ha_generation() != gen || expired) {
-                gen = ha_generation();
-                // Our own changes reach HA's state after the service call returns (the bulb
-                // reports later), so keep the local values while a command is outstanding and
-                // for LP_HOLD_US after the last change.
-                ha_entity_get(i, &s_lp.e);
-                const bool hold = ha_light_busy(i) || esp_timer_get_time() < s_lp.hold_until_us;
-                if (!hold) {
-                    s_lp.hold_until_us = 0;
-                    lp_sync(false);
-                    lp_draw_all();
-                } else {
-                    if (expired) s_lp.hold_until_us = 0;   // still busy: its end bumps the generation
-                    lp_draw_title();
-                }
-                if (!flush_display()) return false;
+            if (current_gen != gen || expired) {
+                gen = current_gen;
+                if (lp_update() && !flush_display()) return false;
             }
         }
         const int sx = x, sy = y;
         lp_slider_t s;
         if (lp_has(HA_CTL_BRIGHTNESS) && lp_near((s = lp_bri(), &s), x, y)) {
-            if (!lp_drag(&s, &s_lp.bri, x, HA_LIGHT_SET_BRIGHTNESS, lp_redraw_bri)) return false;
+            if (!lp_drag(&s, LP_BRIGHTNESS, s_lp.value.bri, x)) return false;
             continue;
         }
         if (s_lp.tab == 0 && lp_has(HA_CTL_COLOR_TEMP) && lp_near((s = lp_kel(), &s), x, y)) {
-            if (!lp_drag(&s, &s_lp.kelvin, x, HA_LIGHT_SET_KELVIN, lp_redraw_kel)) return false;
+            if (!lp_drag(&s, LP_KELVIN, s_lp.value.kelvin, x)) return false;
             continue;
         }
         if (s_lp.tab == 1 && lp_has(HA_CTL_COLOR) && lp_near((s = lp_hue(), &s), x, y)) {
-            s_lp_int = (int)s_lp.hue;
-            if (!lp_drag(&s, &s_lp_int, x, HA_LIGHT_SET_HS, lp_redraw_hue)) return false;
+            if (!lp_drag(&s, LP_HUE, (int)s_lp.value.hue, x)) return false;
             continue;
         }
         if (s_lp.tab == 1 && lp_has(HA_CTL_COLOR) && lp_near((s = lp_sat(), &s), x, y)) {
-            s_lp_int = (int)s_lp.sat;
-            if (!lp_drag(&s, &s_lp_int, x, HA_LIGHT_SET_HS, lp_redraw_sat)) return false;
+            if (!lp_drag(&s, LP_SATURATION, (int)s_lp.value.sat, x)) return false;
             continue;
         }
 
@@ -1197,6 +1356,7 @@ static bool light_page(int i)
                 ESP_LOGI(TAG, "Light tab: %s", tab == 0 ? "White" : "Color");
                 lp_draw_tabs();
                 lp_draw_tab_content();
+                lp_draw_title();
                 if (!flush_display()) return false;
             }
             continue;
@@ -1210,10 +1370,7 @@ static bool light_page(int i)
                 const int r = track_press(LP_PRESETS[hit], LP_PRESET_NAMES[hit], BTN_NEUTRAL, x, y);
                 if (r < 0) return false;
                 if (r == 1) {
-                    s_lp.kelvin = lp_clamp(LP_PRESET_K[hit], s_lp.e.light.min_kelvin, s_lp.e.light.max_kelvin);
-                    lp_send(HA_LIGHT_SET_KELVIN);
-                    lp_redraw_kel();
-                    lp_draw_title();
+                    lp_edit(LP_KELVIN, lp_clamp(LP_PRESET_K[hit], l->min_kelvin, l->max_kelvin));
                     if (!flush_display()) return false;
                 }
                 continue;
@@ -1226,6 +1383,7 @@ static bool light_page(int i)
             for (int k = 0; k < 8; k++) if (abs(sx - lp_swatch_x(k)) <= 19) hit = k;
             if (hit >= 0) {
                 bool shown = true, inside = true;
+                touch_state_t touch;
                 lp_draw_swatch(hit, true);
                 if (!flush_display()) return false;
                 do {
@@ -1236,14 +1394,10 @@ static bool light_page(int i)
                         if (!flush_display()) return false;
                     }
                     delay_ms(POLL_MS);
-                } while (touch_read(&x, &y, NULL, NULL));
+                } while ((touch = poll_gesture(&x, &y, NULL, NULL)) == TOUCH_DOWN);
                 lp_draw_swatch(hit, false);
-                if (inside) {
-                    s_lp.hue = LP_SWATCH_HUES[hit];   // saturation unchanged
-                    lp_send(HA_LIGHT_SET_HS);
-                    s_lp_int = (int)s_lp.hue;
-                    lp_redraw_hue();
-                    lp_draw_title();
+                if (touch == TOUCH_UP && inside) {
+                    lp_edit(LP_HUE, LP_SWATCH_HUES[hit]);
                 }
                 if (!flush_display()) return false;
                 continue;
@@ -1252,6 +1406,7 @@ static bool light_page(int i)
 
         int ex, ey;
         const int motion = lp_release(sx, sy, &ex, &ey);
+        if (motion < 0) continue;
         const int dx = ex - sx, dy = ey - sy;
         if (motion > TAP_SLOP_PX + 8) {
             if (dx >= SWIPE_MIN_PX && abs(dx) >= 2 * abs(dy)) return true;   // swipe right: back
@@ -1278,13 +1433,15 @@ static bool gallery(void)
     static int page = PAGE_PHOTO;
     int x, y;
     while (true) {
+        uint32_t home_gen = page == PAGE_HOME ? ha_generation() : 0;
+        bool home_wifi = page == PAGE_HOME && wifi_is_connected();
         esp_err_t err = ESP_OK;
         switch (page) {
         case PAGE_WIDGETS: show_widgets(); break;
         case PAGE_FONTS:   show_fonts(); break;
         case PAGE_GAMMA:   show_gamma(); break;
         case PAGE_THEMES:  show_themes(); break;
-        case PAGE_HOME:    show_home(); break;
+        case PAGE_HOME:    update_home(true, home_wifi); break;
         default:
             err = page == PAGE_PHOTO ? show_photo() : show_gradients();
             if (err == ESP_OK) {
@@ -1302,19 +1459,19 @@ static bool gallery(void)
         ESP_LOGI(TAG, "Gallery: %s", names[page]);
 
         bool redraw = false;
-        uint32_t home_gen = ha_generation();
-        bool home_wifi = wifi_is_connected();
         while (!redraw) {
-            while (!touch_read(&x, &y, NULL, NULL)) {
+            while (poll_gesture(&x, &y, NULL, NULL) != TOUCH_DOWN) {
                 delay_ms(POLL_MS);
                 // The Home page follows pushed states, the HA connection (both bump the
                 // generation) and the Wi-Fi state without a touch.
-                if (page == PAGE_HOME && (ha_generation() != home_gen || wifi_is_connected() != home_wifi)) {
-                    home_gen = ha_generation();
-                    home_wifi = wifi_is_connected();
-                    for (int i = 0; i < ha_entity_count() && i < HOME_ROWS; i++) draw_home_row(i);
-                    draw_home_footer();
-                    if (!flush_display()) return false;
+                if (page == PAGE_HOME) {
+                    const uint32_t gen = ha_generation();
+                    const bool wifi = wifi_is_connected();
+                    if (gen != home_gen || wifi != home_wifi) {
+                        home_gen = gen;
+                        home_wifi = wifi;
+                        if (update_home(false, wifi) && !flush_display()) return false;
+                    }
                 }
             }
             const int start_x = x, start_y = y;
@@ -1341,13 +1498,15 @@ static bool gallery(void)
                 continue;
             }
             int dx = 0, dy = 0, max_motion = 0;
+            touch_state_t touch;
             do {
                 dx = x - start_x;
                 dy = y - start_y;
                 int motion = abs(dx) + abs(dy);
                 if (motion > max_motion) max_motion = motion;
                 delay_ms(POLL_MS);
-            } while (touch_read(&x, &y, NULL, NULL));
+            } while ((touch = poll_gesture(&x, &y, NULL, NULL)) == TOUCH_DOWN);
+            if (touch == TOUCH_ERROR) continue;
 
             if (max_motion <= (page == PAGE_HOME ? HOME_TAP_SLOP_PX : TAP_SLOP_PX)) {
                 if (page == PAGE_WIDGETS) {
@@ -1362,14 +1521,14 @@ static bool gallery(void)
                 } else if (page == PAGE_HOME) {
                     const int i = home_row_at(start_y);
                     ha_entity_t e;
-                    if (i >= 0 && ha_entity_get(i, &e) && e.controls && start_x < LP_PILL_X - 16) {
+                    if (i < 0 || !ha_entity_get(i, &e)) continue;
+                    if (e.controls && start_x < LP_PILL_X - 16) {
                         if (!light_page(i)) return false;
                         redraw = true;   // back to Home
-                    } else if (i >= 0 && ha_type_switchable(e.type)) {
+                    } else if (ha_type_switchable(e.type)) {
                         esp_err_t herr = ha_toggle(i);   // returns at once; the row shows the expected state
                         if (herr != ESP_OK) ESP_LOGW(TAG, "Toggle %s: %s", e.id, esp_err_to_name(herr));
-                        draw_home_row(i);
-                        if (!flush_display()) return false;
+                        if (update_home(false, wifi_is_connected()) && !flush_display()) return false;
                     }
                 } else if (page == PAGE_THEMES) {
                     bool ok = true;
@@ -1390,7 +1549,13 @@ static bool gallery(void)
                 }
                 continue;
             }
-            if (abs(dx) >= SWIPE_MIN_PX && abs(dx) >= 2 * abs(dy)) {
+            if (page == PAGE_HOME && abs(dy) >= SWIPE_MIN_PX && abs(dy) >= 2 * abs(dx)) {
+                const int next = s_home_page + (dy < 0 ? 1 : -1);
+                if (next >= 0 && next * HOME_ROWS < ha_entity_count()) {
+                    s_home_page = next;
+                    redraw = true;
+                }
+            } else if (abs(dx) >= SWIPE_MIN_PX && abs(dx) >= 2 * abs(dy)) {
                 int next = page + (dx < 0 ? 1 : -1);
                 if (next >= 0 && next < PAGE_COUNT) {
                     page = next;
@@ -1474,12 +1639,15 @@ static bool draw_canvas(void)
             }
         }
 
-        bool now = touch_read(&x, &y, &rx, &ry);
+        const bool now = poll_gesture(&x, &y, &rx, &ry) == TOUCH_DOWN;
         if (now && !down && x >= lcd_width() - GALLERY_BUTTON_W && y < GALLERY_BUTTON_H) {
+            touch_state_t touch;
             do {
                 delay_ms(POLL_MS);
-            } while (touch_read(&x, &y, NULL, NULL));
-            return true;
+                touch = poll_gesture(&x, &y, NULL, NULL);
+            } while (touch == TOUCH_DOWN);
+            if (touch == TOUCH_UP) return true;
+            continue;
         }
         if (now && (!down || x != last_x || y != last_y)) {
             if (first_update) start = start_timing();
@@ -1517,7 +1685,9 @@ void app_main(void)
     // Non-blocking: the demo runs the same without Wi-Fi. Screenshots need the framebuffer.
     wifi_start();
     web_start();
-    if (ha_init() == ESP_OK) ha_start();
+    esp_err_t ha_err = ha_init();
+    if (ha_err == ESP_OK) ha_err = ha_start();
+    if (ha_err != ESP_OK) ESP_LOGE(TAG, "Home Assistant init: %s", esp_err_to_name(ha_err));
 
     if (lcd_init() != ESP_OK) {
         // No built-in LCD on this board (or init failed): fast-blink the LEDs.

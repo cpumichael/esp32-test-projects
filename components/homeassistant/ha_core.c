@@ -37,6 +37,8 @@ static const struct {
     { "climate",       HA_CLIMATE,       "attributes.current_temperature", "climate.set_temperature",  "temperature" },
 };
 #define TYPE_COUNT (sizeof(TYPES) / sizeof(TYPES[0]))
+#define DEFAULT_MIN_KELVIN 2000
+#define DEFAULT_MAX_KELVIN 6500
 
 const char *ha_type_name(ha_type_t type)
 {
@@ -108,6 +110,8 @@ int ha_core_parse_entities(const char *json, ha_entity_t *out, int max)
         ha_entity_t *e = &out[count];
         memset(e, 0, sizeof(*e));
         e->type = TYPES[t].type;
+        e->light.min_kelvin = DEFAULT_MIN_KELVIN;
+        e->light.max_kelvin = DEFAULT_MAX_KELVIN;
         char domain[24];
         if (!copy_str(e->id, sizeof(e->id), id, "") || !split_dot(e->id, domain, sizeof(domain), NULL)) {
             warn("%.40s: entity_id too long or not <domain>.<name>; skipped", id->valuestring);
@@ -235,9 +239,12 @@ void ha_core_light(const ha_entity_t *cfg, const ha_raw_t *raw, ha_light_t *out)
         if (pct < 1 && raw->brightness > 0) pct = 1;
         out->brightness_pct = pct > 100 ? 100 : pct;
     }
-    out->min_kelvin = raw->has_min_k ? raw->min_k : 2000;
-    out->max_kelvin = raw->has_max_k ? raw->max_k : 6500;
-    if (out->max_kelvin <= out->min_kelvin) out->max_kelvin = out->min_kelvin + 1;
+    out->min_kelvin = raw->has_min_k ? raw->min_k : DEFAULT_MIN_KELVIN;
+    out->max_kelvin = raw->has_max_k ? raw->max_k : DEFAULT_MAX_KELVIN;
+    if (out->min_kelvin <= 0 || out->max_kelvin <= out->min_kelvin) {
+        out->min_kelvin = DEFAULT_MIN_KELVIN;
+        out->max_kelvin = DEFAULT_MAX_KELVIN;
+    }
     out->has_kelvin = raw->has_kelvin;
     out->kelvin = raw->kelvin;
     if (!raw->has_kelvin && raw->has_xy) {

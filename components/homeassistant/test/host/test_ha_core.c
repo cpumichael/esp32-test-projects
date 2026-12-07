@@ -379,6 +379,7 @@ static void test_light_controls(void)
         "{\"id\":\"light.dim\",\"type\":\"light\",\"controls\":[\"brightness\",\"sparkle\"]},"
         "{\"id\":\"switch.fan\",\"type\":\"switch\",\"controls\":[\"brightness\"]}]}", e, 3) == 3);
     CHECK(e[0].controls == (HA_CTL_BRIGHTNESS | HA_CTL_COLOR_TEMP | HA_CTL_COLOR));
+    CHECK(e[0].light.min_kelvin == 2000 && e[0].light.max_kelvin == 6500);
     CHECK(e[1].controls == HA_CTL_BRIGHTNESS);
     CHECK(e[2].controls == 0);
     CHECK(s_warnings == 2);
@@ -438,6 +439,10 @@ static void test_light_controls(void)
     r2.brightness = 1;
     ha_core_light(&e[1], &r2, &l);
     CHECK(l.min_kelvin == 2000 && l.max_kelvin == 6500 && l.brightness_pct == 1);
+    r2.has_min_k = r2.has_max_k = true;
+    r2.min_k = r2.max_k = 2700;
+    ha_core_light(&e[0], &r2, &l);
+    CHECK(l.min_kelvin == 2000 && l.max_kelvin == 6500);
 
     // Full state object (REST shape) also fills the light attributes.
     ha_reading_t rd;

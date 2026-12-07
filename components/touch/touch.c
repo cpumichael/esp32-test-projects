@@ -65,16 +65,15 @@ esp_err_t touch_init(void)
     return ESP_OK;
 }
 
-bool touch_read(int *x, int *y, int *raw_x, int *raw_y)
+touch_state_t touch_poll(int *x, int *y, int *raw_x, int *raw_y)
 {
     if (!s_tp || esp_lcd_touch_read_data(s_tp) != ESP_OK) {
-        return false;
+        return TOUCH_ERROR;
     }
     esp_lcd_touch_point_data_t pt;
     uint8_t n = 0;
-    if (esp_lcd_touch_get_data(s_tp, &pt, &n, 1) != ESP_OK || n == 0) {
-        return false;
-    }
+    if (esp_lcd_touch_get_data(s_tp, &pt, &n, 1) != ESP_OK) return TOUCH_ERROR;
+    if (n == 0) return TOUCH_UP;
     int rx = pt.x, ry = pt.y;
     int sx = TOUCH_SWAP_XY ? ry : rx;
     int sy = TOUCH_SWAP_XY ? rx : ry;
@@ -84,7 +83,7 @@ bool touch_read(int *x, int *y, int *raw_x, int *raw_y)
     if (raw_y) *raw_y = ry;
     *x = sx;
     *y = sy;
-    return true;
+    return TOUCH_DOWN;
 }
 
 #else  // no built-in touch on this board
@@ -95,9 +94,14 @@ esp_err_t touch_init(void)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
-bool touch_read(int *x, int *y, int *raw_x, int *raw_y)
+touch_state_t touch_poll(int *x, int *y, int *raw_x, int *raw_y)
 {
-    return false;
+    return TOUCH_ERROR;
 }
 
 #endif
+
+bool touch_read(int *x, int *y, int *raw_x, int *raw_y)
+{
+    return touch_poll(x, y, raw_x, raw_y) == TOUCH_DOWN;
+}

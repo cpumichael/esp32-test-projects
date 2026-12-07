@@ -23,8 +23,8 @@ bool ha_entity_get(int i, ha_entity_t *out);
 uint32_t ha_generation(void);
 
 // Once Wi-Fi is up, connect, authenticate and subscribe to every entity; states then
-// update as Home Assistant pushes them. Reconnects on its own.
-void ha_start(void);
+// update as Home Assistant pushes them. Reconnects on its own. A failed startup can be retried.
+esp_err_t ha_start(void);
 
 // True while connected, authenticated and subscribed. Changes bump ha_generation().
 bool ha_connected(void);
@@ -48,6 +48,14 @@ esp_err_t ha_light_set(int i, const ha_light_cmd_t *cmd);
 
 // True while a light command for entity i is queued or in flight.
 bool ha_light_busy(int i);
+
+typedef struct {
+    bool busy;
+    uint8_t failed;  // HA_LIGHT_SET_* fields whose most recent service call failed
+} ha_light_status_t;
+
+// Read the command status for a light. Status changes bump ha_generation().
+ha_light_status_t ha_light_status(int i);
 
 // Call the entity's set service with value in its set field (brightness_pct, value,
 // temperature, position, ...). Blocking.

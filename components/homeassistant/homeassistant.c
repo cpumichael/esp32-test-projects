@@ -24,6 +24,7 @@ static const char *TAG = "ha";
 #define MSG_MAX         16384    // largest message we reassemble (one entity's full state)
 #define CALL_TIMEOUT_MS 5000
 #define SEND_TIMEOUT_MS 2000
+#define RECONNECT_MS    10000
 #define PENDING_US      (8 * 1000 * 1000)   // ha_toggle: give up waiting for HA's new state
 #define CMD_QUEUE_LEN   8
 #define LIGHT_GAP_US    (250 * 1000)        // minimum spacing of light commands
@@ -51,7 +52,7 @@ enum { OP_TOGGLE, OP_LIGHT };
 // still wait in the queue, and whether a light command is queued or in flight.
 static ha_light_cmd_t s_light_want[HA_MAX_ENTITIES];
 static bool s_light_queued[HA_MAX_ENTITIES];
-static bool s_light_busy[HA_MAX_ENTITIES];
+static ha_light_status_t s_light_status[HA_MAX_ENTITIES];
 
 // Under s_lock: the last state HA reported, and ha_toggle's expected state.
 static ha_reading_t s_real[HA_MAX_ENTITIES];
@@ -59,6 +60,8 @@ static bool s_real_valid[HA_MAX_ENTITIES];
 static bool s_expect[HA_MAX_ENTITIES];
 static int64_t s_deadline_us[HA_MAX_ENTITIES];
 static esp_websocket_client_handle_t s_client;
+static TaskHandle_t s_worker;
+static bool s_started;               // under s_lock
 
 // Touched only by the websocket task.
 static ha_raw_t s_raw[HA_MAX_ENTITIES];
@@ -351,8 +354,6 @@ static void on_ws_event(void *arg, esp_event_base_t base, int32_t id, void *even
 static esp_err_t call(int i, char *(*build)(int id, const ha_entity_t *cfg, void *arg), void *arg)
 {
     if (i < 0 || i >= s_count) return ESP_ERR_INVALID_ARG;
-    if (!s_client) return ESP_ERR_INVALID_STATE;
-
     xSemaphoreTake(s_call_mx, portMAX_DELAY);
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_state != ST_READY) {
@@ -453,9 +454,11 @@ esp_err_t ha_light_set(int i, const ha_light_cmd_t *cmd)
 {
     if (i < 0 || i >= s_count || !cmd) return ESP_ERR_INVALID_ARG;
     if (s_entities[i].type != HA_LIGHT || !cmd->set) return ESP_ERR_NOT_SUPPORTED;
-    if (!ha_connected() || !s_cmds) return ESP_ERR_INVALID_STATE;
-
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_state != ST_READY) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
     ha_light_cmd_t *w = &s_light_want[i];
     if (!s_light_queued[i]) memset(w, 0, sizeof(*w));
     // Merge: newer values win, fields set earlier and not yet sent stay.
@@ -475,8 +478,8 @@ esp_err_t ha_light_set(int i, const ha_light_cmd_t *cmd)
         const int item = CMD(i, OP_LIGHT);
         if (xQueueSend(s_cmds, &item, 0) == pdTRUE) {
             s_light_queued[i] = true;
-            if (!s_light_busy[i]) s_generation++;
-            s_light_busy[i] = true;
+            if (!s_light_status[i].busy) s_generation++;
+            s_light_status[i].busy = true;
         } else {
             err = ESP_ERR_NO_MEM;
         }
@@ -487,11 +490,16 @@ esp_err_t ha_light_set(int i, const ha_light_cmd_t *cmd)
 
 bool ha_light_busy(int i)
 {
-    if (i < 0 || i >= s_count) return false;
+    return ha_light_status(i).busy;
+}
+
+ha_light_status_t ha_light_status(int i)
+{
+    if (i < 0 || i >= s_count) return (ha_light_status_t){0};
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool busy = s_light_busy[i];
+    ha_light_status_t status = s_light_status[i];
     xSemaphoreGive(s_lock);
-    return busy;
+    return status;
 }
 
 // Sends queued commands one at a time, and ends toggles whose new state never arrived.
@@ -518,12 +526,16 @@ static void cmd_task(void *arg)
                 ha_light_cmd_t cmd = s_light_want[i];   // the newest values
                 s_light_queued[i] = false;
                 xSemaphoreGive(s_lock);
-                call(i, build_light, &cmd);
+                const esp_err_t err = call(i, build_light, &cmd);
                 xSemaphoreTake(s_lock, portMAX_DELAY);
-                if (!s_light_queued[i]) {
-                    s_light_busy[i] = false;
-                    s_generation++;
-                }
+                ha_light_status_t *status = &s_light_status[i];
+                const uint8_t before = status->failed;
+                const uint8_t color = HA_LIGHT_SET_KELVIN | HA_LIGHT_SET_HS;
+                const uint8_t replaced = cmd.set & color ? cmd.set | color : cmd.set;
+                status->failed &= ~replaced;
+                if (err != ESP_OK) status->failed |= cmd.set;
+                status->busy = s_light_queued[i];
+                if (!status->busy || status->failed != before) s_generation++;
                 xSemaphoreGive(s_lock);
             }
         }
@@ -544,44 +556,66 @@ esp_err_t ha_set_value(int i, float value)
     return call(i, build_value, &value);
 }
 
-static void start_task(void *arg)
+static esp_err_t start_client(void)
 {
-    // Wait for the first Wi-Fi connection; after that the client reconnects on its own.
-    while (!wifi_is_connected()) vTaskDelay(pdMS_TO_TICKS(500));
-
     static char uri[192];
     if (!ha_core_ws_url(CONFIG_HA_URL, uri, sizeof(uri))) {
-        ESP_LOGE(TAG, "CONFIG_HA_URL must start with http:// or https://");
-        vTaskDelete(NULL);
+        ESP_LOGE(TAG, "Invalid CONFIG_HA_URL");
+        return ESP_ERR_INVALID_ARG;
     }
     const esp_websocket_client_config_t cfg = {
         .uri = uri,
         .crt_bundle_attach = esp_crt_bundle_attach,   // used only for wss://
         .buffer_size = 2048,
         .task_stack = 6144,
-        .reconnect_timeout_ms = 10000,
+        .reconnect_timeout_ms = RECONNECT_MS,
         .network_timeout_ms = 10000,
         .ping_interval_sec = 15,
         .pingpong_timeout_sec = 45,
     };
     s_client = esp_websocket_client_init(&cfg);
-    if (!s_client) {
-        ESP_LOGE(TAG, "esp_websocket_client_init failed");
-        vTaskDelete(NULL);
+    if (!s_client) return ESP_ERR_NO_MEM;
+
+    esp_err_t err = esp_websocket_register_events(s_client, WEBSOCKET_EVENT_ANY, on_ws_event, NULL);
+    // Keep the worker available for retries if the WebSocket client fails to start.
+    if (err == ESP_OK && !s_worker && xTaskCreate(cmd_task, "ha_cmd", 4096, NULL, 4, &s_worker) != pdPASS) {
+        err = ESP_ERR_NO_MEM;
     }
-    esp_websocket_register_events(s_client, WEBSOCKET_EVENT_ANY, on_ws_event, NULL);
-    esp_err_t err = esp_websocket_client_start(s_client);
-    if (err != ESP_OK) ESP_LOGE(TAG, "Start: %s", esp_err_to_name(err));
-    else ESP_LOGI(TAG, "Connecting to %s", uri);
+    if (err == ESP_OK) err = esp_websocket_client_start(s_client);
+    if (err != ESP_OK) {
+        esp_websocket_client_destroy(s_client);
+        s_client = NULL;
+        return err;
+    }
+    ESP_LOGI(TAG, "Connecting to %s", uri);
+    return ESP_OK;
+}
+
+static void start_task(void *arg)
+{
+    // Wait for the first Wi-Fi connection; after that the client reconnects on its own.
+    for (;;) {
+        while (!wifi_is_connected()) vTaskDelay(pdMS_TO_TICKS(500));
+        const esp_err_t err = start_client();
+        if (err == ESP_OK) break;
+        ESP_LOGE(TAG, "Home Assistant startup failed: %s", esp_err_to_name(err));
+        if (err == ESP_ERR_INVALID_ARG) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_started = false;
+            xSemaphoreGive(s_lock);
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(RECONNECT_MS));
+    }
     vTaskDelete(NULL);
 }
 
-void ha_start(void)
+esp_err_t ha_start(void)
 {
-    if (!ha_configured() || s_count == 0) return;
-    static bool started;
-    if (started) return;
-    started = true;
-    xTaskCreate(start_task, "ha_start", 3072, NULL, 4, NULL);
-    xTaskCreate(cmd_task, "ha_cmd", 4096, NULL, 4, NULL);
+    if (!ha_configured() || s_count == 0) return ESP_OK;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_started) s_started = xTaskCreate(start_task, "ha_start", 3072, NULL, 4, NULL) == pdPASS;
+    const esp_err_t err = s_started ? ESP_OK : ESP_ERR_NO_MEM;
+    xSemaphoreGive(s_lock);
+    return err;
 }

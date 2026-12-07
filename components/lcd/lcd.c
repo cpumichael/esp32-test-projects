@@ -8,6 +8,7 @@ static const char *TAG = "lcd";
 
 #if CONFIG_BOARD_LCD_ILI9341
 
+#include <stdatomic.h>
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include <math.h>
@@ -53,6 +54,7 @@ static SemaphoreHandle_t s_done;        // counting: given once per completed co
 static esp_err_t s_draw_error;
 static uint32_t s_window_count;
 static uint16_t *s_frame;
+static atomic_bool s_frame_ready;
 // Held by the drawing task from its first framebuffer write until lcd_flush(), so
 // lcd_snapshot() only ever copies complete updates.
 static SemaphoreHandle_t s_frame_lock;
@@ -241,11 +243,12 @@ esp_err_t lcd_flush(void)
 esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms)
 {
     if (!dst) return ESP_ERR_INVALID_ARG;
-    if (!s_frame || !s_frame_lock) return ESP_ERR_INVALID_STATE;
-    const bool locked = xSemaphoreTake(s_frame_lock, pdMS_TO_TICKS(timeout_ms < 0 ? 0 : timeout_ms)) == pdTRUE;
-    if (!locked) ESP_LOGW(TAG, "Snapshot: drawing did not flush within %d ms; copying anyway", timeout_ms);
+    if (!atomic_load_explicit(&s_frame_ready, memory_order_acquire)) return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_frame_lock, pdMS_TO_TICKS(timeout_ms < 0 ? 0 : timeout_ms)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
     for (int i = 0; i < LCD_W * LCD_H; i++) dst[i] = swap16(s_frame[i]);
-    if (locked) xSemaphoreGive(s_frame_lock);
+    xSemaphoreGive(s_frame_lock);
     return ESP_OK;
 }
 
@@ -260,6 +263,7 @@ esp_err_t lcd_enable_framebuffer(void)
     s_frame = heap_caps_calloc(LCD_W * LCD_H, sizeof(*s_frame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_frame) return ESP_ERR_NO_MEM;
     s_dirty = (lcd_region_t){ 0, 0, LCD_W, LCD_H };
+    atomic_store_explicit(&s_frame_ready, true, memory_order_release);
     return ESP_OK;
 }
 

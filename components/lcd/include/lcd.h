@@ -93,7 +93,7 @@ esp_err_t lcd_enable_framebuffer(void);
 // Copy the current screen (RGB565, normal byte order, 320x240) into dst. Waits up to
 // timeout_ms for the drawing task to finish its current update (its next lcd_flush()),
 // so a half-drawn widget is never captured. Safe to call from another task. Needs the
-// framebuffer: ESP_ERR_INVALID_STATE without it.
+// framebuffer: ESP_ERR_INVALID_STATE without it, ESP_ERR_TIMEOUT if the update overruns the wait.
 esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms);
 
 // Present changed framebuffer regions, wait for DMA, and return any latched transfer error.

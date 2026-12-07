@@ -10,6 +10,11 @@
 // ESP_ERR_NOT_SUPPORTED if the board has no touch; ESP_ERR_NOT_FOUND if it doesn't answer.
 esp_err_t touch_init(void);
 
+typedef enum { TOUCH_ERROR, TOUCH_UP, TOUCH_DOWN } touch_state_t;
+
+// A failed poll cannot establish whether the finger has been lifted.
+touch_state_t touch_poll(int *x, int *y, int *raw_x, int *raw_y);
+
 // Poll the controller. Returns true while a finger is down and fills x/y (screen) and,
 // if non-NULL, raw_x/raw_y (controller coordinates, portrait 240x320) for calibration.
 bool touch_read(int *x, int *y, int *raw_x, int *raw_y);

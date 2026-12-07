@@ -18,12 +18,16 @@ static const char INDEX_HTML[] =
     "img{width:640px;max-width:100%;image-rendering:pixelated;border:1px solid #445;margin-top:12px}"
     "a,label{color:#0af;margin:0 8px}</style></head><body>"
     "<img id=s src=/screenshot.bmp alt=screenshot><p>"
-    "<a href=# onclick='load();return false'>Refresh</a>"
+    "<a href=# id=refresh>Refresh</a>"
     "<label><input type=checkbox id=auto> Auto (1 s)</label>"
     "<a href=/screenshot.bmp download=lcd.bmp>Download</a></p>"
     "<script>const s=document.getElementById('s'),a=document.getElementById('auto');"
-    "function load(){s.src='/screenshot.bmp?t='+Date.now()}"
-    "s.onload=()=>{if(a.checked)setTimeout(load,1000)};a.onchange=()=>{if(a.checked)load()};</script>"
+    "let timer,request=0;"
+    "function load(){clearTimeout(timer);s.src='/screenshot.bmp?t='+Date.now()+'&n='+ ++request}"
+    "function schedule(){clearTimeout(timer);if(a.checked)timer=setTimeout(()=>{if(a.checked)load()},1000)}"
+    "s.onload=s.onerror=schedule;"
+    "a.onchange=()=>{if(a.checked)load();else clearTimeout(timer)};"
+    "document.getElementById('refresh').onclick=e=>{e.preventDefault();load()};</script>"
     "</body></html>";
 
 static uint16_t *s_shot;   // snapshot copy in PSRAM, allocated on the first request
@@ -54,9 +58,9 @@ static esp_err_t screenshot_get(httpd_req_t *req)
     esp_err_t err = lcd_snapshot(s_shot, SNAPSHOT_TIMEOUT_MS);
     if (err != ESP_OK) {
         httpd_resp_set_status(req, "503 Service Unavailable");
-        httpd_resp_sendstr(req, err == ESP_ERR_INVALID_STATE ? "No framebuffer (needs PSRAM)\n"
-                                                             : "Snapshot failed\n");
-        return ESP_OK;
+        return httpd_resp_sendstr(req, err == ESP_ERR_INVALID_STATE ? "No framebuffer (needs PSRAM)\n"
+                                      : err == ESP_ERR_TIMEOUT ? "Display update still in progress\n"
+                                                               : "Snapshot failed\n");
     }
     const int64_t t_copy = esp_timer_get_time();
 
@@ -100,7 +104,11 @@ static esp_err_t screenshot_get(httpd_req_t *req)
             return ESP_FAIL;
         }
     }
-    httpd_resp_send_chunk(req, NULL, 0);
+    esp_err_t sent = httpd_resp_send_chunk(req, NULL, 0);
+    if (sent != ESP_OK) {
+        ESP_LOGW(TAG, "Screenshot: failed to finish response");
+        return sent;
+    }
     ESP_LOGI(TAG, "Screenshot: copy %d ms, total %d ms", (int)((t_copy - t0) / 1000),
              (int)((esp_timer_get_time() - t0) / 1000));
     return ESP_OK;
