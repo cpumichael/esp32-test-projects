@@ -12,7 +12,8 @@ esp_err_t touch_init(void);
 
 typedef enum { TOUCH_ERROR, TOUCH_UP, TOUCH_DOWN } touch_state_t;
 
-// A failed poll cannot establish whether the finger has been lifted.
+// Read one sample. x and y are required, raw_x/raw_y are optional.
+// Only TOUCH_DOWN changes the outputs. TOUCH_ERROR cannot establish release.
 touch_state_t touch_poll(int *x, int *y, int *raw_x, int *raw_y);
 
 // Poll the controller. Returns true while a finger is down and fills x/y (screen) and,
