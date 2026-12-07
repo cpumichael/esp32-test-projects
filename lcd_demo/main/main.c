@@ -1714,6 +1714,13 @@ void app_main(void)
         }
     }
 
+    const esp_err_t gamma_err = lcd_set_gamma(2); // Adafruit
+    if (gamma_err == ESP_OK) {
+        ESP_LOGI(TAG, "Startup gamma: %s", lcd_gamma_name(lcd_get_gamma()));
+    } else {
+        ESP_LOGW(TAG, "Could not set startup gamma: %s", esp_err_to_name(gamma_err));
+    }
+
     bool have_touch = touch_init() == ESP_OK;
     if (!benchmark("direct")) return;
 #if CONFIG_SPIRAM
