@@ -5,7 +5,7 @@
 #include "esp_err.h"
 #include "ha_types.h"
 
-// Home Assistant over its REST API. Entities come from ha_entities.json at the repo root
+// Home Assistant over its WebSocket API (/api/websocket). Entities come from ha_entities.json at the repo root
 // (embedded at build time); CONFIG_HA_URL and CONFIG_HA_TOKEN come from secrets.defaults.
 
 // Parse the embedded entity list. Safe to call without Wi-Fi or a token.
@@ -22,17 +22,32 @@ bool ha_entity_get(int i, ha_entity_t *out);
 // Bumped whenever a cached state changes, so a UI knows to redraw.
 uint32_t ha_generation(void);
 
-// Start a task that refreshes every entity every CONFIG_HA_POLL_MS once Wi-Fi is up.
-void ha_start_polling(void);
+// Once Wi-Fi is up, connect, authenticate and subscribe to every entity; states then
+// update as Home Assistant pushes them. Reconnects on its own.
+void ha_start(void);
 
-// Read one entity now (blocking HTTP GET) and update its cache.
-esp_err_t ha_refresh(int i);
+// True while connected, authenticated and subscribed. Changes bump ha_generation().
+bool ha_connected(void);
 
-// Turn on/off (switch, light, climate, fan, ...) or open/close (cover). Blocking.
+// Turn on/off (switch, light, climate, fan, ...) or open/close (cover). Blocks until Home
+// Assistant answers (up to 5 s); the new state arrives through the subscription.
+// ESP_ERR_INVALID_STATE when not connected.
 esp_err_t ha_set_on(int i, bool on);
 
-// Toggle based on the cached state. Blocking.
+// Toggle without blocking: the cached entity flips at once and is marked `pending`, and a
+// worker task sends <domain>.toggle (so HA decides from its own state). `pending` clears
+// when HA reports the expected state, or after 8 s / on failure, showing HA's real state.
+// Repeated taps queue repeated toggles. ESP_ERR_INVALID_STATE when not connected.
 esp_err_t ha_toggle(int i);
+
+// Change a light (entities with "controls"): brightness, white temperature or color via
+// light.turn_on. Non-blocking and coalesced: calls made while one is queued merge into it
+// (newest values win; kelvin and hue/sat replace each other), so a slider can call this on
+// every move. ESP_ERR_INVALID_STATE when not connected.
+esp_err_t ha_light_set(int i, const ha_light_cmd_t *cmd);
+
+// True while a light command for entity i is queued or in flight.
+bool ha_light_busy(int i);
 
 // Call the entity's set service with value in its set field (brightness_pct, value,
 // temperature, position, ...). Blocking.

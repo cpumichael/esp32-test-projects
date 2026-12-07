@@ -1,30 +1,17 @@
-// Live check against the real Home Assistant, using the firmware's ha_core parsing and
-// request building over libcurl:  tools/test_ha.sh --live [--toggle <entity_id>]
+// Live check against the real Home Assistant over its WebSocket API, using the firmware's
+// ha_core message building and parsing over libcurl:  tools/test_ha.sh --live [--toggle <entity_id>]
 // Reads CONFIG_HA_URL / CONFIG_HA_TOKEN from secrets.defaults and the entities from
-// ha_entities.json. The token is never printed, only its length.
+// ha_entities.json. The token is never printed, only its length. Needs a libcurl with
+// WebSocket support (Homebrew curl; tools/test_ha.sh finds it).
 #include <curl/curl.h>
+#include <poll.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include "ha_core.h"
 
-typedef struct { char *data; size_t len; } buf_t;
-
-static size_t on_data(char *p, size_t size, size_t n, void *arg)
-{
-    buf_t *b = arg;
-    size_t add = size * n;
-    char *grown = realloc(b->data, b->len + add + 1);
-    if (!grown) return 0;
-    b->data = grown;
-    memcpy(b->data + b->len, p, add);
-    b->len += add;
-    b->data[b->len] = '\0';
-    return add;
-}
-
-static char s_url[256], s_auth[1024];
+static char s_url[256], s_token[1024];
 
 // Read KEY="value" from secrets.defaults. Reports lines that lack the CONFIG_ prefix,
 // without their values.
@@ -55,61 +42,110 @@ static bool read_secret(const char *path, const char *key, char *out, size_t siz
     return found;
 }
 
-static long http(const char *path, const char *body, buf_t *resp)
+// ---- WebSocket over libcurl (CONNECT_ONLY = 2: libcurl does the upgrade, we send/recv frames)
+
+static CURL *s_ws;
+static char *s_msg;          // last received message (owned)
+
+// Receive one complete text message (all fragments) within timeout_ms. libcurl answers
+// pings itself. Returns false on timeout or error.
+static bool ws_recv(int timeout_ms)
 {
-    char url[512];
-    snprintf(url, sizeof(url), "%s%s", s_url, path);
-    CURL *c = curl_easy_init();
-    struct curl_slist *h = NULL;
-    h = curl_slist_append(h, s_auth);
-    h = curl_slist_append(h, "Content-Type: application/json");
-    curl_easy_setopt(c, CURLOPT_URL, url);
-    curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
-    curl_easy_setopt(c, CURLOPT_TIMEOUT, 5L);
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, on_data);
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, resp);
-    if (body) curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
-    long status = 0;
-    CURLcode rc = curl_easy_perform(c);
-    if (rc == CURLE_OK) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
-    else printf("  request failed: %s\n", curl_easy_strerror(rc));
-    curl_slist_free_all(h);
-    curl_easy_cleanup(c);
-    return status;
+    free(s_msg);
+    s_msg = NULL;
+    size_t len = 0, cap = 0;
+    curl_socket_t sock;
+    curl_easy_getinfo(s_ws, CURLINFO_ACTIVESOCKET, &sock);
+    for (;;) {
+        char chunk[4096];
+        size_t got = 0;
+        const struct curl_ws_frame *meta = NULL;
+        CURLcode rc = curl_ws_recv(s_ws, chunk, sizeof(chunk), &got, &meta);
+        if (rc == CURLE_AGAIN) {
+            struct pollfd p = { .fd = sock, .events = POLLIN };
+            if (poll(&p, 1, timeout_ms) <= 0) return false;
+            continue;
+        }
+        if (rc != CURLE_OK) {
+            printf("  ws receive: %s\n", curl_easy_strerror(rc));
+            return false;
+        }
+        if (!(meta->flags & CURLWS_TEXT)) continue;   // pong, close, binary
+        if (len + got + 1 > cap) {
+            cap = (len + got + 1) * 2;
+            char *grown = realloc(s_msg, cap);
+            if (!grown) return false;
+            s_msg = grown;
+        }
+        memcpy(s_msg + len, chunk, got);
+        len += got;
+        s_msg[len] = '\0';
+        if (meta->bytesleft == 0 && !(meta->flags & CURLWS_CONT)) return true;
+    }
 }
 
-static const char *hint(long status)
+static bool ws_send(char *msg)   // frees msg
 {
-    return status == 401 ? " (token rejected: check CONFIG_HA_TOKEN)"
-         : status == 404 ? " (unknown entity_id)" : "";
+    if (!msg) return false;
+    size_t sent = 0;
+    CURLcode rc = curl_ws_send(s_ws, msg, strlen(msg), &sent, 0, CURLWS_TEXT);
+    free(msg);
+    if (rc != CURLE_OK) printf("  ws send: %s\n", curl_easy_strerror(rc));
+    return rc == CURLE_OK;
 }
 
-static bool read_state(const ha_entity_t *e, ha_reading_t *r)
+static ha_entity_t s_entities[HA_MAX_ENTITIES];
+static ha_raw_t s_raw[HA_MAX_ENTITIES];
+static int s_count;
+static uint32_t s_seen;      // entities with an initial state
+
+// Receive and apply messages until result `id` arrives (or, with id 0, until timeout).
+// Returns the result's success; *changed collects the entities that events touched.
+static bool pump(int id, int timeout_ms, uint32_t *changed, ha_ws_msg_t *result)
 {
-    char path[128];
-    snprintf(path, sizeof(path), "/api/states/%s", e->id);
-    buf_t resp = { 0 };
-    long status = http(path, NULL, &resp);
-    bool ok = status == 200 && resp.data && ha_core_parse_state(e, resp.data, r);
-    printf("  GET %-48s HTTP %ld%s", e->id, status, hint(status));
-    if (ok) printf("  -> %s, \"%s\"%s", r->on ? "on" : "off", r->text, r->has_value ? " (number)" : "");
-    printf("\n");
-    free(resp.data);
-    return ok;
+    ha_ws_msg_t m;
+    while (ws_recv(timeout_ms)) {
+        ha_core_ws_message(s_msg, s_entities, s_count, s_raw, &m);
+        if (m.kind == HA_WS_EVENT && changed) *changed |= m.changed;
+        if (m.kind == HA_WS_RESULT && m.id == id) {
+            if (result) *result = m;
+            return m.success;
+        }
+    }
+    if (result) memset(result, 0, sizeof(*result));
+    return false;
 }
 
-static bool set_on(const ha_entity_t *e, bool on)
+static void print_entity(int i)
 {
-    char path[96], body[160];
-    if (!ha_core_toggle_request(e, on, path, sizeof(path), body, sizeof(body))) {
-        printf("  %s can't be switched (type %s)\n", e->id, ha_type_name(e->type));
+    ha_reading_t r;
+    ha_core_reading(&s_entities[i], &s_raw[i], &r);
+    printf("  %-48s ", s_entities[i].id);
+    if (!s_raw[i].has_state) printf("no state (unknown entity_id?)\n");
+    else printf("-> %s, \"%s\"%s\n", r.on ? "on" : "off", r.text, r.has_value ? " (number)" : "");
+    if (s_entities[i].controls && s_raw[i].has_state) {
+        ha_light_t l;
+        ha_core_light(&s_entities[i], &s_raw[i], &l);
+        static const char *const MODES[] = { "none", "white", "color" };
+        printf("     light: mode %s, brightness %s%d%%, %d K (range %d-%d)%s, hue %.1f sat %.1f%s\n", MODES[l.mode],
+               l.has_brightness ? "" : "n/a ", l.brightness_pct, l.kelvin, l.min_kelvin, l.max_kelvin,
+               !l.has_kelvin ? " n/a" : l.kelvin_estimated ? " estimated" : "", l.hue, l.sat, l.has_hs ? "" : " n/a");
+    }
+}
+
+static bool set_on(int i, int id, bool on)
+{
+    char *msg = ha_core_toggle_msg(id, &s_entities[i], on);
+    if (!msg) {
+        printf("  %s can't be switched (type %s)\n", s_entities[i].id, ha_type_name(s_entities[i].type));
         return false;
     }
-    buf_t resp = { 0 };
-    long status = http(path, body, &resp);
-    printf("  POST %s %s -> HTTP %ld%s\n", path, body, status, hint(status));
-    free(resp.data);
-    return status == 200;
+    printf("  call_service %s %s\n", on ? "on" : "off", s_entities[i].id);
+    ha_ws_msg_t res;
+    if (!ws_send(msg)) return false;
+    const bool ok = pump(id, 5000, NULL, &res);
+    if (!ok) printf("  -> failed%s%s\n", res.error[0] ? ": " : " (no result)", res.error);
+    return ok;
 }
 
 static void log_warning(const char *msg) { printf("  warning: %s\n", msg); }
@@ -126,16 +162,18 @@ int ha_live_main(int argc, char **argv)
     char path[1024];
 
     snprintf(path, sizeof(path), "%s/secrets.defaults", root);
-    char token[900] = "";
     const bool have_url = read_secret(path, "CONFIG_HA_URL", s_url, sizeof(s_url));
-    const bool have_token = read_secret(path, "CONFIG_HA_TOKEN", token, sizeof(token));
+    const bool have_token = read_secret(path, "CONFIG_HA_TOKEN", s_token, sizeof(s_token));
     printf("secrets.defaults: CONFIG_HA_URL %s, CONFIG_HA_TOKEN %s",
            have_url ? s_url : "missing", have_token ? "present" : "missing");
-    if (have_token) printf(" (%zu chars)", strlen(token));
+    if (have_token) printf(" (%zu chars)", strlen(s_token));
     printf("\n");
     if (!have_url || !have_token) return 1;
-    snprintf(s_auth, sizeof(s_auth), "Authorization: Bearer %s", token);
-    memset(token, 0, sizeof(token));
+    char ws_url[300];
+    if (!ha_core_ws_url(s_url, ws_url, sizeof(ws_url))) {
+        printf("CONFIG_HA_URL must start with http:// or https://\n");
+        return 1;
+    }
 
     snprintf(path, sizeof(path), "%s/ha_entities.json", root);
     FILE *f = fopen(path, "rb");
@@ -148,46 +186,94 @@ int ha_live_main(int argc, char **argv)
     json[n] = '\0';
     fclose(f);
     ha_core_set_log(log_warning);
-    static ha_entity_t entities[HA_MAX_ENTITIES];
-    int count = ha_core_parse_entities(json, entities, HA_MAX_ENTITIES);
-    printf("ha_entities.json: %d entities\n", count);
-    if (count <= 0) return 1;
+    s_count = ha_core_parse_entities(json, s_entities, HA_MAX_ENTITIES);
+    printf("ha_entities.json: %d entities\n", s_count);
+    if (s_count <= 0) return 1;
 
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    buf_t api = { 0 };
-    long status = http("/api/", NULL, &api);
-    printf("GET /api/ -> HTTP %ld%s\n", status, hint(status));
-    free(api.data);
-    if (status != 200) {
-        curl_global_cleanup();
-        return 1;
+    s_ws = curl_easy_init();
+    curl_easy_setopt(s_ws, CURLOPT_URL, ws_url);
+    curl_easy_setopt(s_ws, CURLOPT_CONNECT_ONLY, 2L);
+    curl_easy_setopt(s_ws, CURLOPT_CONNECTTIMEOUT, 5L);
+    CURLcode rc = curl_easy_perform(s_ws);
+    long status = 0;
+    curl_easy_getinfo(s_ws, CURLINFO_RESPONSE_CODE, &status);
+    printf("Connect %s -> %s (HTTP %ld)\n", ws_url, rc == CURLE_OK ? "OK" : curl_easy_strerror(rc), status);
+    int result = 1;
+    ha_ws_msg_t m;
+    if (rc != CURLE_OK) goto done;
+
+    // auth_required -> auth -> auth_ok / auth_invalid
+    if (!ws_recv(5000)) goto done;
+    ha_core_ws_message(s_msg, NULL, 0, NULL, &m);
+    if (m.kind != HA_WS_AUTH_REQUIRED) {
+        printf("Expected auth_required, got %.80s\n", s_msg);
+        goto done;
+    }
+    ws_send(ha_core_auth_msg(s_token));
+    memset(s_token, 0, sizeof(s_token));
+    if (!ws_recv(5000)) goto done;
+    ha_core_ws_message(s_msg, NULL, 0, NULL, &m);
+    printf("Auth: %s%s%s\n", m.kind == HA_WS_AUTH_OK ? "ok" : "FAILED", m.error[0] ? ": " : "", m.error);
+    if (m.kind != HA_WS_AUTH_OK) {
+        if (m.kind == HA_WS_AUTH_INVALID) printf("  token rejected: check CONFIG_HA_TOKEN\n");
+        goto done;
     }
 
-    int ok = 0;
-    for (int i = 0; i < count; i++) {
-        ha_reading_t r;
-        if (read_state(&entities[i], &r)) ok++;
-    }
-    printf("%d/%d entities read\n", ok, count);
-
-    int rc = ok == count ? 0 : 1;
-    if (toggle) {
-        int i = 0;
-        while (i < count && strcmp(entities[i].id, toggle) != 0) i++;
-        if (i == count) {
-            printf("--toggle %s: not in ha_entities.json\n", toggle);
-            rc = 1;
-        } else {
-            ha_reading_t before, after;
-            bool good = read_state(&entities[i], &before) && set_on(&entities[i], !before.on);
-            sleep(1);
-            good = good && read_state(&entities[i], &after) && after.on != before.on;
-            printf("Toggle %s: %s\n", toggle, good ? "state changed" : "state did NOT change");
-            printf("Restoring the original state...\n");
-            set_on(&entities[i], before.on);
-            if (!good) rc = 1;
+    // One subscription per entity, as the firmware does; collect the initial states.
+    for (int i = 0; i < s_count; i++) ws_send(ha_core_subscribe_msg(i + 1, &s_entities[i], 1));
+    int answered = 0, failed = 0;
+    while (answered < s_count || s_seen != (s_count == 32 ? 0xffffffffu : (1u << s_count) - 1)) {
+        if (!ws_recv(answered < s_count ? 5000 : 1000)) break;   // unknown ids never send a state
+        ha_core_ws_message(s_msg, s_entities, s_count, s_raw, &m);
+        if (m.kind == HA_WS_EVENT) s_seen |= m.changed;
+        if (m.kind == HA_WS_RESULT && m.id >= 1 && m.id <= s_count) {
+            answered++;
+            if (!m.success) {
+                failed++;
+                printf("  subscribe %s: %s\n", s_entities[m.id - 1].id, m.error);
+            }
         }
     }
+    int ok = 0;
+    for (int i = 0; i < s_count; i++) {
+        print_entity(i);
+        if (s_raw[i].has_state) ok++;
+    }
+    printf("%d/%d subscriptions answered, %d failed; %d/%d entities have a state\n", answered, s_count, failed, ok,
+           s_count);
+    result = answered == s_count && failed == 0 && ok == s_count ? 0 : 1;
+
+    if (toggle) {
+        int i = 0;
+        while (i < s_count && strcmp(s_entities[i].id, toggle) != 0) i++;
+        if (i == s_count) {
+            printf("--toggle %s: not in ha_entities.json\n", toggle);
+            result = 1;
+            goto done;
+        }
+        int id = s_count + 1;
+        ha_reading_t before, after;
+        ha_core_reading(&s_entities[i], &s_raw[i], &before);
+        bool good = s_raw[i].has_state && set_on(i, id++, !before.on);
+        // The new state arrives as a "c" diff; wait for it (up to 5 s).
+        uint32_t changed = 0;
+        for (int tries = 0; good && tries < 10; tries++) {
+            pump(0, 500, &changed, NULL);
+            ha_core_reading(&s_entities[i], &s_raw[i], &after);
+            if (after.on != before.on) break;
+        }
+        good = good && after.on != before.on;
+        if (good) print_entity(i);
+        printf("Toggle %s: %s\n", toggle, good ? "state changed (pushed over the subscription)" : "state did NOT change");
+        printf("Restoring the original state...\n");
+        set_on(i, id++, before.on);
+        if (!good) result = 1;
+    }
+
+done:
+    free(s_msg);
+    curl_easy_cleanup(s_ws);
     curl_global_cleanup();
-    return rc;
+    return result;
 }

@@ -12,7 +12,7 @@ endif()
 
 idf_component_register(SRCS "homeassistant.c" "ha_core.c"
                        INCLUDE_DIRS "include"
-                       PRIV_REQUIRES esp_http_client esp_timer mbedtls wifi
+                       PRIV_REQUIRES esp_timer mbedtls wifi
                        EMBED_TXTFILES "${_entities}")
 
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)

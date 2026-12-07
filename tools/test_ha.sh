@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Host tests for components/homeassistant (no board needed).
 #
-#   tools/test_ha.sh                          unit tests of ha_core.c (parsing, requests)
-#   tools/test_ha.sh --live                   read every entity in ha_entities.json from the real HA
-#   tools/test_ha.sh --live --toggle <id>     also toggle one entity, check it changed, restore it
+#   tools/test_ha.sh                          unit tests of ha_core.c (parsing, WebSocket messages)
+#   tools/test_ha.sh --live                   connect to the real HA over its WebSocket API,
+#                                             authenticate and read every entity in ha_entities.json
+#   tools/test_ha.sh --live --toggle <id>     also toggle one entity, wait for the pushed change, restore it
 #
 # --live reads CONFIG_HA_URL / CONFIG_HA_TOKEN from secrets.defaults; the token is never printed.
-# cJSON comes from the managed component that any lcd_demo build downloads.
+# It needs a libcurl with WebSocket support: macOS's own libcurl has none, Homebrew's
+# (`brew install curl`, 8.11 or later) does. cJSON comes from the managed component that any
+# lcd_demo build downloads.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HA="$ROOT/components/homeassistant"
@@ -17,12 +20,24 @@ if [ -z "$CJSON" ]; then
 fi
 OUT="${TMPDIR:-/tmp}/test_ha"
 mkdir -p "$OUT"
-cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -O1 -g \
-    -I"$HA" -I"$HA/include" -I"$CJSON" \
-    "$HA/ha_core.c" "$CJSON/cJSON.c" "$HA/test/host/test_ha_core.c" "$HA/test/host/ha_live.c" \
-    -lcurl -o "$OUT/test_ha_core"
+CFLAGS=(-std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -O1 -g -I"$HA" -I"$HA/include" -I"$CJSON")
+SRCS=("$HA/ha_core.c" "$CJSON/cJSON.c" "$HA/test/host/test_ha_core.c")
+
 if [ "${1:-}" = --live ]; then
     shift
-    exec "$OUT/test_ha_core" --live "$ROOT" "$@"
+    CURL_CONFIG=""
+    for c in "$(brew --prefix curl 2>/dev/null || true)/bin/curl-config" /opt/homebrew/opt/curl/bin/curl-config \
+             /usr/local/opt/curl/bin/curl-config "$(command -v curl-config || true)"; do
+        if [ -x "$c" ] && "$c" --protocols | grep -qx WS; then CURL_CONFIG="$c"; break; fi
+    done
+    if [ -z "$CURL_CONFIG" ]; then
+        echo "No libcurl with WebSocket support found: brew install curl (8.11 or later)" >&2
+        exit 2
+    fi
+    LIBDIR="$("$CURL_CONFIG" --prefix)/lib"
+    cc "${CFLAGS[@]}" -DHA_LIVE $("$CURL_CONFIG" --cflags) "${SRCS[@]}" "$HA/test/host/ha_live.c" \
+        $("$CURL_CONFIG" --libs) -Wl,-rpath,"$LIBDIR" -o "$OUT/test_ha_live"
+    exec "$OUT/test_ha_live" --live "$ROOT" "$@"
 fi
+cc "${CFLAGS[@]}" "${SRCS[@]}" -o "$OUT/test_ha_core"
 exec "$OUT/test_ha_core" "$ROOT/ha_entities.example.json"

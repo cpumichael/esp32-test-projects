@@ -1,11 +1,12 @@
 {
-  "_comment": "Copy to ha_entities.json (git-ignored) and list your own entities. type: sensor, binary_sensor, switch, light, number, cover, climate. get: \"state\" or \"attributes.<name>\" (defaults per type). set: {\"service\": \"<domain>.<service>\", \"field\": \"<data field>\"}, or false for read-only. On/off and toggle use <domain>.turn_on/turn_off (open_cover/close_cover for covers).",
+  "_comment": "Copy to ha_entities.json (git-ignored) and list your own entities. type: sensor, binary_sensor, switch, light, number, cover, climate. get: \"state\" or \"attributes.<name>\" (defaults per type). set: {\"service\": \"<domain>.<service>\", \"field\": \"<data field>\"}, or false for read-only. controls (lights only): any of \"brightness\", \"color_temp\", \"color\"; tapping the row (not its switch) opens a page with those controls. On/off and toggle use <domain>.turn_on/turn_off (open_cover/close_cover for covers).",
   "entities": [
     { "id": "sensor.living_room_temperature", "type": "sensor", "name": "Living room", "unit": "C" },
     { "id": "binary_sensor.front_door", "type": "binary_sensor", "name": "Front door" },
     { "id": "light.kitchen", "type": "light", "name": "Kitchen",
       "get": "attributes.brightness", "unit": "%",
-      "set": { "service": "light.turn_on", "field": "brightness_pct" } },
+      "set": { "service": "light.turn_on", "field": "brightness_pct" },
+      "controls": ["brightness", "color_temp", "color"] },
     { "id": "switch.fan", "type": "switch", "name": "Fan" },
     { "id": "input_number.target", "type": "number", "name": "Target",
       "set": { "service": "input_number.set_value", "field": "value" } },
