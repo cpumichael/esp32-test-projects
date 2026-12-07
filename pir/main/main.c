@@ -57,8 +57,12 @@ void app_main(void)
     ESP_LOGI(TAG, "Sensor needs ~30-60 s to warm up after power-on; false triggers are normal until then");
 
 #if PIR_HTTPD
-    wifi_start();
-    web_start();
+    const esp_err_t wifi_err = wifi_start();
+    if (wifi_err == ESP_OK) {
+        web_start();
+    } else if (wifi_err != ESP_ERR_NOT_FOUND) {
+        ESP_LOGW(TAG, "Running offline: %s", esp_err_to_name(wifi_err));
+    }
 #endif
 #if PIR_OLED
     pir_oled_start();

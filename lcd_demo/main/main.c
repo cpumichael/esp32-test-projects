@@ -458,16 +458,17 @@ static int slider_percent(void)
 }
 
 // The board's address for the screenshot URL, or the connection state.
-static const char *wifi_label(void)
+static const char *wifi_label(char ip[WIFI_IP_STR_SIZE])
 {
-    return wifi_is_connected() ? wifi_ip_str() : "Wi-Fi offline";
+    return wifi_ip_copy(ip) ? ip : "Wi-Fi offline";
 }
 
 static void show_widgets(void)
 {
     lcd_fill(T->bg);
     status_bar("Widgets", NULL);
-    const char *net = wifi_label();
+    char ip[WIFI_IP_STR_SIZE];
+    const char *net = wifi_label(ip);
     lcd_text_font(lcd_width() - 72 - lcd_text_font_width(net, &font_atkinson14), 5, net,
                   &font_atkinson14, T->dim, T->surface);
     draw_icon(lcd_width() - 64, 5, ICON_SUN, LCD_YELLOW, T->surface);
@@ -641,7 +642,8 @@ static void show_themes(void)
     draw_button(BTN_OK, "Edit", BTN_SECONDARY, false);
     draw_button(BTN_CANCEL, "Cancel", BTN_NEUTRAL, false);
 
-    list_row(ROW1, "Wi-Fi", wifi_label(), true);
+    char ip[WIFI_IP_STR_SIZE];
+    list_row(ROW1, "Wi-Fi", wifi_label(ip), true);
     list_row(ROW2, "Battery", "87%", false);
     lcd_text_font(16, 222, "Tap: next theme | title: redraw | hold slider: sweep", &font_atkinson12, T->dim, T->bg);
 }
@@ -797,7 +799,7 @@ static void draw_home_row(int row, const ha_entity_t *e)
     lcd_rect(8, y + HOME_ROW_H - 1, lcd_width() - 16, 1, T->track);
 }
 
-static bool update_home(bool full, bool wifi)
+static bool update_home(bool full)
 {
     const int count = ha_entity_count();
     const int first = s_home_page * HOME_ROWS;
@@ -829,14 +831,15 @@ static bool update_home(bool full, bool wifi)
     }
 
     char msg[sizeof(s_home_footer)];
+    char ip[WIFI_IP_STR_SIZE];
     if (!ha_configured()) {
         snprintf(msg, sizeof(msg), "Set CONFIG_HA_URL and CONFIG_HA_TOKEN in secrets.defaults");
-    } else if (!wifi) {
+    } else if (!wifi_ip_copy(ip)) {
         snprintf(msg, sizeof(msg), "Wi-Fi offline");
     } else if (!ha_connected()) {
-        snprintf(msg, sizeof(msg), "Home Assistant offline | %s", wifi_ip_str());
+        snprintf(msg, sizeof(msg), "Home Assistant offline | %s", ip);
     } else {
-        snprintf(msg, sizeof(msg), "Tap a switch or light to toggle | %s", wifi_ip_str());
+        snprintf(msg, sizeof(msg), "Tap a switch or light to toggle | %s", ip);
     }
     if (full || strcmp(msg, s_home_footer) != 0) {
         strcpy(s_home_footer, msg);
@@ -1451,7 +1454,7 @@ static bool gallery(void)
         case PAGE_FONTS:   show_fonts(); break;
         case PAGE_GAMMA:   show_gamma(); break;
         case PAGE_THEMES:  show_themes(); break;
-        case PAGE_HOME:    update_home(true, home_wifi); break;
+        case PAGE_HOME:    update_home(true); break;
         default:
             err = page == PAGE_PHOTO ? show_photo() : show_gradients();
             if (err == ESP_OK) {
@@ -1480,7 +1483,7 @@ static bool gallery(void)
                     if (gen != home_gen || wifi != home_wifi) {
                         home_gen = gen;
                         home_wifi = wifi;
-                        if (update_home(false, wifi) && !flush_display()) return false;
+                        if (update_home(false) && !flush_display()) return false;
                     }
                 }
             }
@@ -1538,7 +1541,7 @@ static bool gallery(void)
                     } else if (ha_type_switchable(e.type)) {
                         esp_err_t herr = ha_toggle(i);   // returns at once; the row shows the expected state
                         if (herr != ESP_OK) ESP_LOGW(TAG, "Toggle %s: %s", e.id, esp_err_to_name(herr));
-                        if (update_home(false, wifi_is_connected()) && !flush_display()) return false;
+                        if (update_home(false) && !flush_display()) return false;
                     }
                 } else if (page == PAGE_THEMES) {
                     bool ok = true;
@@ -1693,10 +1696,14 @@ void app_main(void)
     board_log_chip_info();
     board_leds_init();
     // Non-blocking: the demo runs the same without Wi-Fi. Screenshots need the framebuffer.
-    wifi_start();
-    web_start();
+    const esp_err_t wifi_err = wifi_start();
+    if (wifi_err == ESP_OK) {
+        web_start();
+    } else if (wifi_err != ESP_ERR_NOT_FOUND) {
+        ESP_LOGW(TAG, "Running offline: %s", esp_err_to_name(wifi_err));
+    }
     esp_err_t ha_err = ha_init();
-    if (ha_err == ESP_OK) ha_err = ha_start();
+    if (ha_err == ESP_OK && wifi_err == ESP_OK) ha_err = ha_start();
     if (ha_err != ESP_OK) ESP_LOGE(TAG, "Home Assistant init: %s", esp_err_to_name(ha_err));
 
     if (lcd_init() != ESP_OK) {
