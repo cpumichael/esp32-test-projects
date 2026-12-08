@@ -7,6 +7,8 @@
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_pm.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "jpeg_decoder.h"
 #include "board.h"
@@ -1439,10 +1441,89 @@ static bool light_page(int i)
     }
 }
 
+// ---- Power page: turn the screen off; a touch anywhere turns it back on ----
+
+#define SCREEN_OFF_POLL_MS 100   // touch polling while the screen is off
+#define SCREEN_OFF_CPU_MHZ 80     // CPU clock while the screen is off
+
+// Held while the screen is on, so the CPU runs at CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
+// released while it is off, so the CPU drops to SCREEN_OFF_CPU_MHZ. NULL without PM.
+static esp_pm_lock_handle_t s_cpu_lock;
+
+static void power_init(void)
+{
+#if CONFIG_PM_ENABLE
+    const esp_pm_config_t pm = {
+        .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+        .min_freq_mhz = SCREEN_OFF_CPU_MHZ,
+        .light_sleep_enable = false,
+    };
+    esp_err_t err = esp_pm_configure(&pm);
+    if (err == ESP_OK) err = esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "screen_on", &s_cpu_lock);
+    if (err == ESP_OK) err = esp_pm_lock_acquire(s_cpu_lock);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Frequency scaling unavailable: %s", esp_err_to_name(err));
+        if (s_cpu_lock) esp_pm_lock_delete(s_cpu_lock);
+        s_cpu_lock = NULL;
+        return;
+    }
+    ESP_LOGI(TAG, "Frequency scaling: %d MHz with the screen on, %d MHz off",
+             CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ, SCREEN_OFF_CPU_MHZ);
+#endif
+}
+
+static void cpu_full_speed(bool on)
+{
+    if (!s_cpu_lock) return;
+    const esp_err_t err = on ? esp_pm_lock_acquire(s_cpu_lock) : esp_pm_lock_release(s_cpu_lock);
+    if (err != ESP_OK) ESP_LOGW(TAG, "CPU lock %s: %s", on ? "acquire" : "release", esp_err_to_name(err));
+    else ESP_LOGI(TAG, "CPU %" PRIu32 " MHz", esp_rom_get_cpu_ticks_per_us());
+}
+static const box_t BTN_SCREEN_OFF = { 60, 112, 200, 48 };
+
+static void show_power(void)
+{
+    char ip[WIFI_IP_STR_SIZE];
+    lcd_fill(T->bg);
+    status_bar("Power", wifi_label(ip));
+    char line[40];
+    snprintf(line, sizeof(line), "Backlight: %d%%", lcd_get_brightness());
+    lcd_text_font(16, 44, line, &font_atkinson16, T->text, T->bg);
+    lcd_text_font(16, 70, "Wi-Fi and Home Assistant stay", &font_atkinson14, T->dim, T->bg);
+    lcd_text_font(16, 88, "connected while the screen is off.", &font_atkinson14, T->dim, T->bg);
+    draw_button(BTN_SCREEN_OFF, "Screen off", BTN_PRIMARY, false);
+    lcd_text_font(16, 222, "Touch anywhere to wake | Swipe right: Home", &font_atkinson12, T->dim, T->bg);
+}
+
+// Backlight off and panel asleep until the next touch. The panel keeps its image, so
+// nothing is redrawn on wake. The waking touch is swallowed until the finger lifts.
+static void screen_off(void)
+{
+    esp_err_t err = lcd_sleep(true);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Screen off failed: %s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI(TAG, "Screen off");
+    cpu_full_speed(false);
+    int x, y;
+    while (poll_gesture(&x, &y, NULL, NULL) != TOUCH_DOWN) {
+        delay_ms(SCREEN_OFF_POLL_MS);
+    }
+    cpu_full_speed(true);
+    err = lcd_sleep(false);
+    if (err != ESP_OK) ESP_LOGW(TAG, "Screen on failed: %s", esp_err_to_name(err));
+    else ESP_LOGI(TAG, "Screen on");
+    while (poll_gesture(&x, &y, NULL, NULL) == TOUCH_DOWN) {
+        delay_ms(POLL_MS);
+    }
+}
+
 static bool gallery(void)
 {
-    enum { PAGE_PHOTO, PAGE_RINGS, PAGE_GAMMA, PAGE_WIDGETS, PAGE_FONTS, PAGE_THEMES, PAGE_HOME, PAGE_COUNT };
-    static const char *const names[] = { "Cosmic Cliffs", "RGB rings", "Gamma", "Widgets", "Fonts", "Themes", "Home" };
+    enum { PAGE_PHOTO, PAGE_RINGS, PAGE_GAMMA, PAGE_WIDGETS, PAGE_FONTS, PAGE_THEMES, PAGE_HOME, PAGE_POWER, PAGE_COUNT };
+    static const char *const names[] = { "Cosmic Cliffs", "RGB rings", "Gamma", "Widgets", "Fonts", "Themes", "Home",
+                                         "Power" };
     static int page = PAGE_PHOTO;
     int x, y;
     while (true) {
@@ -1455,6 +1536,7 @@ static bool gallery(void)
         case PAGE_GAMMA:   show_gamma(); break;
         case PAGE_THEMES:  show_themes(); break;
         case PAGE_HOME:    update_home(true); break;
+        case PAGE_POWER:   show_power(); break;
         default:
             err = page == PAGE_PHOTO ? show_photo() : show_gradients();
             if (err == ESP_OK) {
@@ -1506,6 +1588,12 @@ static bool gallery(void)
                     continue;
                 }
             }
+            if (page == PAGE_POWER && in_box(BTN_SCREEN_OFF, x, y)) {
+                const int released = track_press(BTN_SCREEN_OFF, "Screen off", BTN_PRIMARY, x, y);
+                if (released < 0) return false;
+                if (released) screen_off();
+                continue;
+            }
             if ((page == PAGE_WIDGETS || page == PAGE_THEMES) && y >= SLIDER_Y - 16 && y <= SLIDER_Y + 16) {
                 if (!slider_drag(x)) return false;
                 continue;
@@ -1522,7 +1610,7 @@ static bool gallery(void)
             if (touch == TOUCH_ERROR) continue;
 
             if (max_motion <= (page == PAGE_HOME ? HOME_TAP_SLOP_PX : TAP_SLOP_PX)) {
-                if (page == PAGE_WIDGETS) {
+                if (page == PAGE_WIDGETS || page == PAGE_POWER) {
                     // Buttons are handled on touch-down above; other taps do nothing here.
                 } else if (page == PAGE_GAMMA) {
                     esp_err_t gerr = lcd_set_gamma((lcd_get_gamma() + 1) % lcd_gamma_count());
@@ -1695,6 +1783,7 @@ void app_main(void)
     ESP_LOGI(TAG, "Built-in LCD + touch demo");
     board_log_chip_info();
     board_leds_init();
+    power_init();
     // Non-blocking: the demo runs the same without Wi-Fi. Screenshots need the framebuffer.
     const esp_err_t wifi_err = wifi_start();
     if (wifi_err == ESP_OK) {

@@ -44,6 +44,13 @@ esp_err_t lcd_backlight(bool on);
 esp_err_t lcd_set_brightness(int percent);
 int lcd_get_brightness(void);
 
+// Screen off: waits for queued drawing, turns the backlight off, then sends DISPOFF and
+// SLPIN. The panel keeps its GRAM and registers, so lcd_sleep(false) (SLPOUT, DISPON,
+// backlight back to the last brightness) shows the same image without a redraw.
+// Each panel command waits 120 ms. Calling it in the current state does nothing.
+esp_err_t lcd_sleep(bool sleep);
+bool lcd_is_asleep(void);
+
 void lcd_fill(uint16_t color);
 void lcd_rect(int x, int y, int w, int h, uint16_t color);                 // filled, clipped
 void lcd_frame(int x, int y, int w, int h, int thick, uint16_t color);     // outline

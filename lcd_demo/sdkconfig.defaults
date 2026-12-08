@@ -3,6 +3,8 @@ CONFIG_WIFI_HOSTNAME="lcd-demo"
 CONFIG_MDNS_ENABLE_CONSOLE_CLI=n
 # Answer requests right away (modem sleep makes the board miss ARP/mDNS broadcasts).
 CONFIG_WIFI_POWER_SAVE=n
+# Dynamic frequency scaling: full speed while the screen is on, 80 MHz while it is off.
+CONFIG_PM_ENABLE=y
 # Wi-Fi, mDNS and the HTTP server don't fit the default 1 MB app partition comfortably.
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"

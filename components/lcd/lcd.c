@@ -370,7 +370,12 @@ static esp_err_t bl_init(void)
         .duty_resolution = BL_BITS,
         .timer_num = BL_TIMER,
         .freq_hz = BL_HZ,
+#if SOC_LEDC_SUPPORT_XTAL_CLOCK
+        // The crystal doesn't change with dynamic frequency scaling (APB does).
+        .clk_cfg = LEDC_USE_XTAL_CLK,
+#else
         .clk_cfg = LEDC_AUTO_CLK,
+#endif
     };
     const ledc_channel_config_t channel = {
         .gpio_num = BOARD_LCD_BL_GPIO,
@@ -581,6 +586,38 @@ esp_err_t lcd_backlight(bool on)
     const esp_err_t err = bl_apply(on ? s_brightness : 0);
     if (err == ESP_OK) s_bl_on = on;
     return err;
+}
+
+static bool s_asleep;
+
+esp_err_t lcd_sleep(bool sleep)
+{
+    if (!s_ready) return ESP_ERR_INVALID_STATE;
+    if (sleep == s_asleep) return ESP_OK;
+    esp_err_t err;
+    if (sleep) {
+        err = lcd_flush();
+        if (err == ESP_OK) err = lcd_backlight(false);
+        if (err == ESP_OK) err = esp_lcd_panel_disp_on_off(s_panel, false);
+        if (err == ESP_OK) err = esp_lcd_panel_disp_sleep(s_panel, true);
+        // Asleep once SLPIN went out; on an earlier error, put the backlight back.
+        if (err == ESP_OK) s_asleep = true;
+        else {
+            esp_lcd_panel_disp_on_off(s_panel, true);
+            lcd_backlight(true);
+        }
+    } else {
+        err = esp_lcd_panel_disp_sleep(s_panel, false);
+        if (err == ESP_OK) s_asleep = false;
+        if (err == ESP_OK) err = esp_lcd_panel_disp_on_off(s_panel, true);
+        if (err == ESP_OK) err = lcd_backlight(true);
+    }
+    return err;
+}
+
+bool lcd_is_asleep(void)
+{
+    return s_asleep;
 }
 
 esp_err_t lcd_set_brightness(int percent)
@@ -1131,6 +1168,8 @@ esp_err_t lcd_init(void)
 int lcd_width(void) { return 0; }
 int lcd_height(void) { return 0; }
 esp_err_t lcd_backlight(bool on) { return ESP_ERR_NOT_SUPPORTED; }
+esp_err_t lcd_sleep(bool sleep) { return ESP_ERR_NOT_SUPPORTED; }
+bool lcd_is_asleep(void) { return false; }
 void lcd_fill(uint16_t color) {}
 esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes) { return ESP_ERR_NOT_SUPPORTED; }
 void lcd_rect(int x, int y, int w, int h, uint16_t color) {}
