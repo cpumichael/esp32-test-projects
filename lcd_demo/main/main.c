@@ -414,9 +414,8 @@ static void draw_buttons(int pressed)
     draw_button(BTN_CANCEL, "Cancel", BTN_NEUTRAL, pressed == 2);
 }
 
-static void draw_toggle(bool on)
+static void draw_toggle(box_t b, bool on)
 {
-    const box_t b = TOGGLE;
     const int d = b.h - 6;
     const lcd_shape_t layers[] = {
         { b.x, b.y, b.w, b.h, b.h / 2, on ? T->accent : T->track },
@@ -636,7 +635,7 @@ static void show_themes(void)
     lcd_text_font(CARD.x + 12, CARD.y + 22, "23.5 C", &font_atkinson24, T->text, T->surface);
     lcd_text_font(TOGGLE.x - 8 - lcd_text_font_width("Fan", &font_atkinson14), TOGGLE.y + 4, "Fan",
                   &font_atkinson14, T->dim, T->surface);
-    draw_toggle(s_toggle);
+    draw_toggle(TOGGLE, s_toggle);
 
     s_slider_value = false;
     draw_slider(slider_percent(), -1);
@@ -1444,42 +1443,49 @@ static bool light_page(int i)
 // ---- Power page: turn the screen off; a touch anywhere turns it back on ----
 
 #define SCREEN_OFF_POLL_MS 100   // touch polling while the screen is off
-#define SCREEN_OFF_CPU_MHZ 80     // CPU clock while the screen is off
+#define SCREEN_OFF_CPU_MHZ 80     // reduced CPU clock while the screen is off
 
-// Held while the screen is on, so the CPU runs at CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
-// released while it is off, so the CPU drops to SCREEN_OFF_CPU_MHZ. NULL without PM.
-static esp_pm_lock_handle_t s_cpu_lock;
+static bool s_slow_cpu_on_screen_off = true;
 
-static void power_init(void)
+// FreeRTOS requests the configured maximum while tasks run, so lower the maximum
+// itself while the screen is off. Wi-Fi and touch polling keep running.
+static void set_screen_cpu_speed(bool screen_on)
 {
 #if CONFIG_PM_ENABLE
+    const int mhz = screen_on ? CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ : SCREEN_OFF_CPU_MHZ;
     const esp_pm_config_t pm = {
-        .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
-        .min_freq_mhz = SCREEN_OFF_CPU_MHZ,
+        .max_freq_mhz = mhz,
+        .min_freq_mhz = mhz,
         .light_sleep_enable = false,
     };
-    esp_err_t err = esp_pm_configure(&pm);
-    if (err == ESP_OK) err = esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "screen_on", &s_cpu_lock);
-    if (err == ESP_OK) err = esp_pm_lock_acquire(s_cpu_lock);
+    const esp_err_t err = esp_pm_configure(&pm);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Frequency scaling unavailable: %s", esp_err_to_name(err));
-        if (s_cpu_lock) esp_pm_lock_delete(s_cpu_lock);
-        s_cpu_lock = NULL;
-        return;
+        ESP_LOGW(TAG, "Could not set CPU to %d MHz: %s", mhz, esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "CPU %" PRIu32 " MHz", esp_rom_get_cpu_ticks_per_us());
     }
-    ESP_LOGI(TAG, "Frequency scaling: %d MHz with the screen on, %d MHz off",
-             CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ, SCREEN_OFF_CPU_MHZ);
+#else
+    (void)screen_on;
 #endif
 }
 
-static void cpu_full_speed(bool on)
-{
-    if (!s_cpu_lock) return;
-    const esp_err_t err = on ? esp_pm_lock_acquire(s_cpu_lock) : esp_pm_lock_release(s_cpu_lock);
-    if (err != ESP_OK) ESP_LOGW(TAG, "CPU lock %s: %s", on ? "acquire" : "release", esp_err_to_name(err));
-    else ESP_LOGI(TAG, "CPU %" PRIu32 " MHz", esp_rom_get_cpu_ticks_per_us());
-}
 static const box_t BTN_SCREEN_OFF = { 60, 112, 200, 48 };
+
+#if CONFIG_PM_ENABLE
+static const box_t CPU_SLEEP_ROW = { 16, 168, 288, 44 };
+
+static void draw_cpu_sleep_option(void)
+{
+    const box_t b = CPU_SLEEP_ROW;
+    lcd_round_box(b.x, b.y, b.w, b.h, BTN_R, 1, T->track, T->surface, T->bg);
+    lcd_text_font(b.x + 12, b.y + 3, "Slow CPU when screen is off", &font_atkinson16, T->text, T->surface);
+    char clock[16];
+    snprintf(clock, sizeof(clock), "%d MHz",
+             s_slow_cpu_on_screen_off ? SCREEN_OFF_CPU_MHZ : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+    lcd_text_font(b.x + 12, b.y + 25, clock, &font_atkinson12, T->dim, T->surface);
+    draw_toggle((box_t){ b.x + b.w - 60, b.y + 9, 48, 26 }, s_slow_cpu_on_screen_off);
+}
+#endif
 
 static void show_power(void)
 {
@@ -1492,6 +1498,9 @@ static void show_power(void)
     lcd_text_font(16, 70, "Wi-Fi and Home Assistant stay", &font_atkinson14, T->dim, T->bg);
     lcd_text_font(16, 88, "connected while the screen is off.", &font_atkinson14, T->dim, T->bg);
     draw_button(BTN_SCREEN_OFF, "Screen off", BTN_PRIMARY, false);
+#if CONFIG_PM_ENABLE
+    draw_cpu_sleep_option();
+#endif
     lcd_text_font(16, 222, "Touch anywhere to wake | Swipe right: Home", &font_atkinson12, T->dim, T->bg);
 }
 
@@ -1504,13 +1513,14 @@ static void screen_off(void)
         ESP_LOGW(TAG, "Screen off failed: %s", esp_err_to_name(err));
         return;
     }
-    ESP_LOGI(TAG, "Screen off");
-    cpu_full_speed(false);
+    const bool slow_cpu = s_slow_cpu_on_screen_off;
+    if (slow_cpu) set_screen_cpu_speed(false);
+    ESP_LOGI(TAG, "Screen off CPU at %" PRIu32 " MHz", esp_rom_get_cpu_ticks_per_us());
     int x, y;
     while (poll_gesture(&x, &y, NULL, NULL) != TOUCH_DOWN) {
         delay_ms(SCREEN_OFF_POLL_MS);
     }
-    cpu_full_speed(true);
+    if (slow_cpu) set_screen_cpu_speed(true);
     err = lcd_sleep(false);
     if (err != ESP_OK) ESP_LOGW(TAG, "Screen on failed: %s", esp_err_to_name(err));
     else ESP_LOGI(TAG, "Screen on");
@@ -1610,8 +1620,16 @@ static bool gallery(void)
             if (touch == TOUCH_ERROR) continue;
 
             if (max_motion <= (page == PAGE_HOME ? HOME_TAP_SLOP_PX : TAP_SLOP_PX)) {
-                if (page == PAGE_WIDGETS || page == PAGE_POWER) {
-                    // Buttons are handled on touch-down above; other taps do nothing here.
+                if (page == PAGE_POWER) {
+#if CONFIG_PM_ENABLE
+                    if (in_box(CPU_SLEEP_ROW, start_x, start_y) && in_box(CPU_SLEEP_ROW, x, y)) {
+                        s_slow_cpu_on_screen_off = !s_slow_cpu_on_screen_off;
+                        draw_cpu_sleep_option();
+                        if (!flush_display()) return false;
+                    }
+#endif
+                } else if (page == PAGE_WIDGETS) {
+                    // Widget buttons are handled on touch-down above.
                 } else if (page == PAGE_GAMMA) {
                     esp_err_t gerr = lcd_set_gamma((lcd_get_gamma() + 1) % lcd_gamma_count());
                     ESP_LOGI(TAG, "Gamma: %s (%s)", lcd_gamma_name(lcd_get_gamma()), esp_err_to_name(gerr));
@@ -1637,7 +1655,7 @@ static bool gallery(void)
                         redraw = true;   // the title redraws the page in the same theme
                     } else if (in_box((box_t){ TOGGLE.x - 40, TOGGLE.y - 10, TOGGLE.w + 50, TOGGLE.h + 20 }, start_x, start_y)) {
                         s_toggle = !s_toggle;
-                        draw_toggle(s_toggle);
+                        draw_toggle(TOGGLE, s_toggle);
                         ok = flush_display();
                     } else {
                         s_theme = (s_theme + 1) % THEME_COUNT;
@@ -1783,7 +1801,7 @@ void app_main(void)
     ESP_LOGI(TAG, "Built-in LCD + touch demo");
     board_log_chip_info();
     board_leds_init();
-    power_init();
+    set_screen_cpu_speed(true);
     // Non-blocking: the demo runs the same without Wi-Fi. Screenshots need the framebuffer.
     const esp_err_t wifi_err = wifi_start();
     if (wifi_err == ESP_OK) {
