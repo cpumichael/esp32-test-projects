@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host tests for components/homeassistant (no board needed).
 #
-#   tools/test_ha.sh                          unit tests of ha_core.c (parsing, WebSocket messages)
+#   tools/test_ha.sh                          host tests for parsing, WebSocket messages and reconnect
 #   tools/test_ha.sh --live                   connect to the real HA over its WebSocket API,
 #                                             authenticate and read every entity in ha_entities.json
 #   tools/test_ha.sh --live --toggle <id>     also toggle one entity, wait for the pushed change, restore it
@@ -40,4 +40,16 @@ if [ "${1:-}" = --live ]; then
     exec "$OUT/test_ha_live" --live "$ROOT" "$@"
 fi
 cc "${CFLAGS[@]}" "${SRCS[@]}" -o "$OUT/test_ha_core"
-exec "$OUT/test_ha_core" "$ROOT/ha_entities.example.json"
+"$OUT/test_ha_core" "$ROOT/ha_entities.example.json"
+
+WS="$ROOT/lcd_demo/managed_components/espressif__esp_websocket_client/include"
+if [ ! -f "$WS/esp_websocket_client.h" ]; then
+    echo "WebSocket client header not found: build lcd_demo once to download it" >&2
+    exit 2
+fi
+cc "${CFLAGS[@]}" -std=gnu11 -I"$HA/test/host/stubs" -I"$ROOT/components/wifi/include" -I"$WS" \
+    -DHA_ENTITIES_EXAMPLE=1 '-DCONFIG_HA_URL="http://ha.test"' '-DCONFIG_HA_TOKEN="test-token"' \
+    "$HA/homeassistant.c" "$HA/ha_core.c" "$CJSON/cJSON.c" "$HA/test/host/test_ha_reconnect.c" \
+    -o "$OUT/test_ha_reconnect"
+"$OUT/test_ha_reconnect" transport-loss
+"$OUT/test_ha_reconnect" clean-close

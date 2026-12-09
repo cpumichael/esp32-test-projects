@@ -568,6 +568,9 @@ static esp_err_t start_client(void)
         .crt_bundle_attach = esp_crt_bundle_attach,   // used only for wss://
         .buffer_size = 2048,
         .task_stack = 6144,
+        // Home Assistant sends a WebSocket Close frame during shutdown. The
+        // SDK's default reconnect policy only covers transport failures.
+        .enable_close_reconnect = true,
         .reconnect_timeout_ms = RECONNECT_MS,
         .network_timeout_ms = 10000,
         .ping_interval_sec = 15,
