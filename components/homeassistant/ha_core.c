@@ -428,11 +428,9 @@ char *ha_core_value_msg(int id, const ha_entity_t *cfg, float value)
 }
 
 // Round to one decimal, so 21.5f goes out as 21.5, not 21.500000953674316.
-static double round1(float v)
+static inline double round1(float v)
 {
-    char num[32];
-    snprintf(num, sizeof(num), "%.1f", v);
-    return strtod(num, NULL);
+    return (double)roundf(v * 10.0f) / 10.0;
 }
 
 char *ha_core_light_msg(int id, const ha_entity_t *cfg, const ha_light_cmd_t *cmd)
