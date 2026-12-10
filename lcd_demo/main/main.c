@@ -15,6 +15,7 @@
 #include "lcd.h"
 #include "touch.h"
 #include "homeassistant.h"
+#include "sysstats.h"
 #include "web.h"
 #include "wifi.h"
 
@@ -1802,6 +1803,8 @@ void app_main(void)
     board_log_chip_info();
     board_leds_init();
     set_screen_cpu_speed(true);
+    const esp_err_t stats_err = sysstats_start();
+    if (stats_err != ESP_OK) ESP_LOGW(TAG, "System stats: %s", esp_err_to_name(stats_err));
     // Non-blocking: the demo runs the same without Wi-Fi. Screenshots need the framebuffer.
     const esp_err_t wifi_err = wifi_start();
     if (wifi_err == ESP_OK) {

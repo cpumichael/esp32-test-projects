@@ -1,10 +1,12 @@
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "lcd.h"
+#include "sysstats.h"
 #include "web.h"
 
 static const char *TAG = "web";
@@ -114,6 +116,32 @@ static esp_err_t screenshot_get(httpd_req_t *req)
     return ESP_OK;
 }
 
+// Latest sysstats snapshot as JSON. Allocates per request (not while sampling) and never
+// waits for a new sample.
+static esp_err_t stats_get(httpd_req_t *req)
+{
+    sysstats_snapshot_t *snap = malloc(sizeof(*snap));
+    if (!snap) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "No memory for the stats\n");
+    }
+    sysstats_get(snap);
+    const size_t len = sysstats_format_json(snap, NULL, 0);
+    char *json = malloc(len + 1);
+    if (!json) {
+        free(snap);
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "No memory for the stats\n");
+    }
+    sysstats_format_json(snap, json, len + 1);
+    free(snap);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    const esp_err_t err = httpd_resp_send(req, json, len);
+    free(json);
+    return err;
+}
+
 void web_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
@@ -127,9 +155,10 @@ void web_start(void)
     static const httpd_uri_t routes[] = {
         { .uri = "/", .method = HTTP_GET, .handler = index_get },
         { .uri = "/screenshot.bmp", .method = HTTP_GET, .handler = screenshot_get },
+        { .uri = "/api/stats", .method = HTTP_GET, .handler = stats_get },
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         httpd_register_uri_handler(server, &routes[i]);
     }
-    ESP_LOGI(TAG, "HTTP server on port %d: / and /screenshot.bmp", cfg.server_port);
+    ESP_LOGI(TAG, "HTTP server on port %d: /, /screenshot.bmp and /api/stats", cfg.server_port);
 }

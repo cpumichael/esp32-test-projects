@@ -5,6 +5,13 @@ CONFIG_MDNS_ENABLE_CONSOLE_CLI=n
 CONFIG_WIFI_POWER_SAVE=n
 # Dynamic frequency scaling: full speed while the screen is on, 80 MHz while it is off.
 CONFIG_PM_ENABLE=y
+# /api/stats (components/sysstats): per-task run time on the 1 MHz esp_timer, which doesn't change
+# with dynamic frequency scaling (the CPU-clock source would). 32-bit counters wrap every ~71.6 min;
+# sysstats takes deltas modulo 2^32. The core-ID option makes uxTaskGetSystemState report affinity.
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y
+CONFIG_FREERTOS_RUN_TIME_COUNTER_TYPE_U32=y
+CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID=y
 # Wi-Fi, mDNS and the HTTP server don't fit the default 1 MB app partition comfortably.
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
