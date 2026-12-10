@@ -41,6 +41,7 @@ int lcd_height(void);   // 240
 // curve; lcd_backlight(false/true) turns it off and back to the last brightness.
 // The GPIO fallback reports 0 or 100. A failed write leaves the reported brightness unchanged.
 esp_err_t lcd_backlight(bool on);
+#define LCD_DEFAULT_BRIGHTNESS 100   // percent lcd_init turns the backlight on at
 esp_err_t lcd_set_brightness(int percent);
 int lcd_get_brightness(void);
 

@@ -350,7 +350,7 @@ static bool s_bl_pwm;            // LEDC set up (else plain GPIO on/off)
 static bool s_bl_timer_ready;
 static bool s_bl_gpio_ready;
 static bool s_bl_on;
-static int s_brightness = 100;   // percent, kept while the backlight is off
+static int s_brightness = LCD_DEFAULT_BRIGHTNESS;   // percent, kept while the backlight is off
 
 static esp_err_t bl_release_timer(void)
 {

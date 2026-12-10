@@ -25,7 +25,7 @@ To change a board's pins or LED type (`CONFIG_BOARD_LED_TYPE_NONE` / `_GPIO` / `
 |---|---|
 | [`adc_oled/`](adc_oled/) | Displays an analog input as an ADC count and bar. On the XIAO ESP32-C6, hold a button on D3 to calibrate pot endpoints, saved across reboots. |
 | [`hello_world/`](hello_world/) | Prints `Hello world!` and chip info, then blinks the LEDs once per second |
-| [`lcd_demo/`](lcd_demo/) | Swipe between a full-screen JPEG and RGB rings on the FNK0104B. The Power page turns the screen off; touch anywhere to wake it. Tap to draw. BOOT clears the canvas and the Gallery button returns to the demos. Joins Wi-Fi and serves the current screen at `http://lcd-demo.local/screenshot.bmp` and CPU, heap and task statistics at `http://lcd-demo.local/api/stats`. |
+| [`lcd_demo/`](lcd_demo/) | Swipe between a full-screen JPEG and RGB rings on the FNK0104B. The brightness slider setting survives reboots. The Power page turns the screen off; touch anywhere to wake it. Tap to draw. BOOT clears the canvas and the Gallery button returns to the demos. Joins Wi-Fi and serves the current screen at `http://lcd-demo.local/screenshot.bmp` and CPU, heap and task statistics at `http://lcd-demo.local/api/stats`. |
 | [`oled_demo/`](oled_demo/) | Boot animation on a 0.96" SSD1306 OLED, then flashes the screen white/black every second |
 | [`pir/`](pir/) | HC-SR501 motion sensor with selectable LED, HTTP dashboard, OLED, and Zigbee outputs |
 

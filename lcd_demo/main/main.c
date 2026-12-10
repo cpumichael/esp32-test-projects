@@ -15,6 +15,7 @@
 #include "lcd.h"
 #include "touch.h"
 #include "homeassistant.h"
+#include "settings.h"
 #include "sysstats.h"
 #include "web.h"
 #include "wifi.h"
@@ -315,6 +316,13 @@ static int s_theme;
 #define KNOB_R      11
 #define VALUE_RIGHT 304      // right edge of the brightness readout
 #define VALUE_Y     28
+
+// Persistent settings (components/settings). Only the user's slider choice is saved: screen
+// sleep and wake go through lcd_sleep/lcd_backlight, which leave the brightness level alone.
+enum { SET_BRIGHTNESS, SET_COUNT };
+static const settings_def_t SETTINGS[SET_COUNT] = {
+    [SET_BRIGHTNESS] = { "brightness", SLIDER_MIN, 100, LCD_DEFAULT_BRIGHTNESS },
+};
 
 typedef struct { int x, y, w, h; } box_t;
 static const box_t BTN_DRAW   = { 16, 124, 92, 36 };
@@ -710,6 +718,7 @@ static bool slider_set_brightness(int percent, int *shown)
         ESP_LOGW(TAG, "Backlight brightness failed: %s", esp_err_to_name(err));
         return true;
     }
+    settings_set(SET_BRIGHTNESS, percent);   // RAM only; the settings task writes flash later
     const int applied = slider_percent();
     if (applied == *shown) return true;
     draw_slider(applied, *shown);
@@ -1803,6 +1812,9 @@ void app_main(void)
     board_log_chip_info();
     board_leds_init();
     set_screen_cpu_speed(true);
+    // Before wifi_start: settings_init does the NVS init that Wi-Fi then reuses (it's idempotent).
+    const esp_err_t settings_err = settings_init(SETTINGS, SET_COUNT);
+    if (settings_err != ESP_OK) ESP_LOGW(TAG, "Settings: %s (using defaults)", esp_err_to_name(settings_err));
     const esp_err_t stats_err = sysstats_start();
     if (stats_err != ESP_OK) ESP_LOGW(TAG, "System stats: %s", esp_err_to_name(stats_err));
     // Non-blocking: the demo runs the same without Wi-Fi. Screenshots need the framebuffer.
@@ -1822,6 +1834,13 @@ void app_main(void)
             board_leds_set(on);
             delay_ms(100);
         }
+    }
+    // The screen is still black here: restore the saved brightness before any UI is drawn.
+    const int brightness = settings_get(SET_BRIGHTNESS);
+    if (brightness != lcd_get_brightness()) {
+        const esp_err_t bl_err = lcd_set_brightness(brightness);
+        if (bl_err == ESP_OK) ESP_LOGI(TAG, "Brightness %d%% (saved)", brightness);
+        else ESP_LOGW(TAG, "Could not restore brightness: %s", esp_err_to_name(bl_err));
     }
 
     const esp_err_t gamma_err = lcd_set_gamma(2); // Adafruit
