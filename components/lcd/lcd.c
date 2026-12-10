@@ -19,6 +19,7 @@ static const char *TAG = "lcd";
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "font5x7.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -259,20 +260,44 @@ esp_err_t lcd_flush(void)
     return s_draw_error;
 }
 
-esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms)
+// Written and read only by the snapshot caller (one HTTP task), so no locking.
+static int64_t s_snap_wait_us, s_snap_copy_us;
+
+static esp_err_t snapshot(uint16_t *dst, int timeout_ms, bool bottom_up)
 {
+    s_snap_wait_us = s_snap_copy_us = 0;
     if (!dst) return ESP_ERR_INVALID_ARG;
     if (!atomic_load_explicit(&s_frame_available, memory_order_acquire)) return ESP_ERR_INVALID_STATE;
+    const int64_t t0 = esp_timer_get_time();
     if (xSemaphoreTake(s_frame_lock, pdMS_TO_TICKS(timeout_ms < 0 ? 0 : timeout_ms)) != pdTRUE) {
+        s_snap_wait_us = esp_timer_get_time() - t0;
         return ESP_ERR_TIMEOUT;
     }
+    const int64_t t1 = esp_timer_get_time();
     esp_err_t err = s_draw_error;
     if (err == ESP_OK && !s_frame_presented) err = ESP_ERR_INVALID_STATE;
-    if (err == ESP_OK) {
+    if (err == ESP_OK && !bottom_up) {
         for (int i = 0; i < LCD_W * LCD_H; i++) dst[i] = swap16(s_frame[i]);
+    } else if (err == ESP_OK) {
+        for (int y = 0; y < LCD_H; y++) {
+            const uint16_t *src = &s_frame[y * LCD_W];
+            uint16_t *out = &dst[(LCD_H - 1 - y) * LCD_W];
+            for (int x = 0; x < LCD_W; x++) out[x] = swap16(src[x]);
+        }
     }
     xSemaphoreGive(s_frame_lock);
+    s_snap_wait_us = t1 - t0;
+    s_snap_copy_us = esp_timer_get_time() - t1;
     return err;
+}
+
+esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms) { return snapshot(dst, timeout_ms, false); }
+esp_err_t lcd_snapshot_bottom_up(uint16_t *dst, int timeout_ms) { return snapshot(dst, timeout_ms, true); }
+
+void lcd_snapshot_timing(int64_t *wait_us, int64_t *copy_us)
+{
+    *wait_us = s_snap_wait_us;
+    *copy_us = s_snap_copy_us;
 }
 
 esp_err_t lcd_enable_framebuffer(void)
@@ -1178,6 +1203,8 @@ int lcd_text(int x, int y, const char *s, int scale, uint16_t fg, uint16_t bg) {
 int lcd_text_width(const char *s, int scale) { return 0; }
 esp_err_t lcd_enable_framebuffer(void) { return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms) { return ESP_ERR_NOT_SUPPORTED; }
+esp_err_t lcd_snapshot_bottom_up(uint16_t *dst, int timeout_ms) { return ESP_ERR_NOT_SUPPORTED; }
+void lcd_snapshot_timing(int64_t *wait_us, int64_t *copy_us) { *wait_us = *copy_us = 0; }
 esp_err_t lcd_flush(void) { return ESP_ERR_NOT_SUPPORTED; }
 uint32_t lcd_window_count(void) { return 0; }
 esp_err_t lcd_set_brightness(int percent) { return ESP_ERR_NOT_SUPPORTED; }

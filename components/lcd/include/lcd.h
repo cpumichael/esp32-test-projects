@@ -105,6 +105,11 @@ esp_err_t lcd_enable_framebuffer(void);
 // framebuffer and a successful first flush. Returns ESP_ERR_INVALID_STATE before then,
 // ESP_ERR_TIMEOUT if the wait expires, or the latched display error if presentation failed.
 esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms);
+// Same, with the rows in reverse order (last row first), as a bottom-up BMP stores them.
+esp_err_t lcd_snapshot_bottom_up(uint16_t *dst, int timeout_ms);
+// Timing of the last lcd_snapshot()/lcd_snapshot_bottom_up() call, in microseconds: waiting for the frame lock, and the
+// copy with byte swap. Both 0 if it returned before taking the lock.
+void lcd_snapshot_timing(int64_t *wait_us, int64_t *copy_us);
 
 // Present changed framebuffer regions, wait for DMA, and return any latched transfer error.
 esp_err_t lcd_flush(void);

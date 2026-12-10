@@ -1,6 +1,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
+#include "esp_clk_tree.h"
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -12,7 +14,7 @@
 static const char *TAG = "web";
 
 #define SNAPSHOT_TIMEOUT_MS 500
-#define ROWS_PER_CHUNK 16
+#define BMP_HEADER_BYTES (14 + 40 + 12)   // file header, BITMAPINFOHEADER, RGB565 masks
 
 static const char INDEX_HTML[] =
     "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width'>"
@@ -32,7 +34,36 @@ static const char INDEX_HTML[] =
     "document.getElementById('refresh').onclick=e=>{e.preventDefault();load()};</script>"
     "</body></html>";
 
-static uint16_t *s_shot;   // snapshot copy in PSRAM, allocated on the first request
+// ---- Screenshot instrumentation: socket-level counters, filled by a send override that calls
+// the server's own default send, so what goes on the wire is unchanged. httpd runs handlers in
+// one task, so plain statics are enough.
+int httpd_default_send(httpd_handle_t hd, int sockfd, const char *buf, size_t buf_len, int flags);  // esp_http_server, not in its public header
+
+#define SLOW_SEND_US 2000   // a send that took this long most likely waited for TCP send buffer space
+
+typedef struct {
+    uint32_t calls, slow;
+    uint64_t bytes;
+    int64_t us, max_us;
+} send_stats_t;
+static send_stats_t s_send;
+
+static int counting_send(httpd_handle_t hd, int sockfd, const char *buf, size_t buf_len, int flags)
+{
+    const int64_t t = esp_timer_get_time();
+    const int ret = httpd_default_send(hd, sockfd, buf, buf_len, flags);
+    const int64_t dt = esp_timer_get_time() - t;
+    s_send.calls++;
+    s_send.us += dt;
+    if (dt > s_send.max_us) s_send.max_us = dt;
+    if (dt >= SLOW_SEND_US) s_send.slow++;
+    if (ret > 0) s_send.bytes += ret;
+    return ret;
+}
+
+// The whole BMP file (header, then pixels), in PSRAM, allocated on the first request. The pixels
+// start at an even offset, so they can be written as uint16_t.
+static uint8_t *s_bmp;
 
 static void put16(uint8_t *p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
 static void put32(uint8_t *p, uint32_t v) { put16(p, v); put16(p + 2, v >> 16); }
@@ -43,34 +74,47 @@ static esp_err_t index_get(httpd_req_t *req)
     return httpd_resp_send(req, INDEX_HTML, sizeof(INDEX_HTML) - 1);
 }
 
-// 16-bit BMP with BI_BITFIELDS RGB565 masks: the framebuffer pixels go out as they are.
+// 16-bit BMP with BI_BITFIELDS RGB565 masks, rows bottom-up. The snapshot writes the pixels
+// straight into the file buffer behind the header, and the file goes out in one
+// httpd_resp_send (Content-Length, no chunked encoding).
+// Instrumented: one log line per request with the time of each stage and the socket writes.
 static esp_err_t screenshot_get(httpd_req_t *req)
 {
+    const int64_t t0 = esp_timer_get_time();
     const int w = lcd_width(), h = lcd_height();
     if (w <= 0 || h <= 0) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         return httpd_resp_sendstr(req, "This board has no LCD\n");
     }
-    if (!s_shot) s_shot = heap_caps_malloc((size_t)w * h * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_shot) {
+    const uint32_t row_bytes = w * 2;   // 640: already a multiple of 4, so no row padding
+    const uint32_t image_bytes = row_bytes * h, file_bytes = BMP_HEADER_BYTES + image_bytes;
+    _Static_assert(BMP_HEADER_BYTES % 2 == 0, "pixels must start 2-byte aligned");
+    if (!s_bmp) s_bmp = heap_caps_malloc(file_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_bmp) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         return httpd_resp_sendstr(req, "No memory for the screenshot\n");
     }
-    const int64_t t0 = esp_timer_get_time();
-    esp_err_t err = lcd_snapshot(s_shot, SNAPSHOT_TIMEOUT_MS);
+    s_send = (send_stats_t){ 0 };
+    httpd_sess_set_send_override(req->handle, httpd_req_to_sockfd(req), counting_send);
+
+    // The chip is little-endian, so each uint16_t is already in BMP byte order.
+    esp_err_t err = lcd_snapshot_bottom_up((uint16_t *)(s_bmp + BMP_HEADER_BYTES), SNAPSHOT_TIMEOUT_MS);
+    int64_t wait_us, copy_us;
+    lcd_snapshot_timing(&wait_us, &copy_us);
     if (err != ESP_OK) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         return httpd_resp_sendstr(req, err == ESP_ERR_INVALID_STATE ? "No presented framebuffer\n"
                                       : err == ESP_ERR_TIMEOUT ? "Display snapshot timed out\n"
                                                                : "Snapshot failed\n");
     }
-    const int64_t t_copy = esp_timer_get_time();
+    const int64_t t_snap = esp_timer_get_time();
 
-    const uint32_t row_bytes = w * 2;   // 640: already a multiple of 4
-    const uint32_t data_offset = 14 + 40 + 12, image_bytes = row_bytes * h;
-    uint8_t hdr[14 + 40 + 12] = { 'B', 'M' };
-    put32(hdr + 2, data_offset + image_bytes);
-    put32(hdr + 10, data_offset);
+    uint8_t *hdr = s_bmp;
+    memset(hdr, 0, BMP_HEADER_BYTES);
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    put32(hdr + 2, file_bytes);
+    put32(hdr + 10, BMP_HEADER_BYTES);
     put32(hdr + 14, 40);              // BITMAPINFOHEADER
     put32(hdr + 18, w);
     put32(hdr + 22, h);               // positive: rows bottom-up
@@ -83,36 +127,29 @@ static esp_err_t screenshot_get(httpd_req_t *req)
     put32(hdr + 54, 0xF800);          // red, green, blue masks
     put32(hdr + 58, 0x07E0);
     put32(hdr + 62, 0x001F);
+    const int64_t encode_us = esp_timer_get_time() - t_snap;
 
     httpd_resp_set_type(req, "image/bmp");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     // Don't let browsers park idle keep-alive sockets in httpd's few slots during auto-refresh.
     httpd_resp_set_hdr(req, "Connection", "close");
-    if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof(hdr)) != ESP_OK) {
-        ESP_LOGW(TAG, "Screenshot: client went away during the header");
-        return ESP_FAIL;
-    }
-
-    // Bottom-up rows; the chip is little-endian, so each uint16_t is already in BMP byte order.
-    static uint8_t chunk[ROWS_PER_CHUNK * 320 * 2];
-    const int rows_per_chunk = sizeof(chunk) / row_bytes;
-    for (int y = h - 1; y >= 0;) {
-        int n = 0;
-        for (; n < rows_per_chunk && y >= 0; n++, y--) {
-            memcpy(chunk + n * row_bytes, &s_shot[y * w], row_bytes);
-        }
-        if (httpd_resp_send_chunk(req, (const char *)chunk, n * row_bytes) != ESP_OK) {
-            ESP_LOGW(TAG, "Screenshot: send failed after %d ms", (int)((esp_timer_get_time() - t0) / 1000));
-            return ESP_FAIL;
-        }
-    }
-    esp_err_t sent = httpd_resp_send_chunk(req, NULL, 0);
+    const int64_t t_send = esp_timer_get_time();
+    const esp_err_t sent = httpd_resp_send(req, (const char *)s_bmp, file_bytes);
+    const int64_t http_us = esp_timer_get_time() - t_send;
     if (sent != ESP_OK) {
-        ESP_LOGW(TAG, "Screenshot: failed to finish response");
+        ESP_LOGW(TAG, "Screenshot: send failed after %d ms", (int)((esp_timer_get_time() - t0) / 1000));
         return sent;
     }
-    ESP_LOGI(TAG, "Screenshot: copy %d ms, total %d ms", (int)((t_copy - t0) / 1000),
-             (int)((esp_timer_get_time() - t0) / 1000));
+    const int64_t total_us = esp_timer_get_time() - t0;
+    uint32_t hz = 0;
+    esp_clk_tree_src_get_freq_hz(SOC_MOD_CLK_CPU, ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED, &hz);
+    ESP_LOGI(TAG, "Screenshot @%" PRIu32 " MHz: total %" PRId64 " us, %" PRIu32 " KB/s | wait %" PRId64
+                  " copy %" PRId64 " encode %" PRId64 " http %" PRId64 " (in send %" PRId64 ") us | file %"
+                  PRIu32 " B, wire %" PRIu64 " B in %" PRIu32 " sends (avg %" PRIu64 " B, max %" PRId64
+                  " us, %" PRIu32 " >= %d us)",
+             hz / 1000000, total_us, (uint32_t)(s_send.bytes * 1000000 / 1024 / (total_us ? total_us : 1)),
+             wait_us, copy_us, encode_us, http_us, s_send.us, file_bytes, s_send.bytes, s_send.calls,
+             s_send.calls ? s_send.bytes / s_send.calls : 0, s_send.max_us, s_send.slow, SLOW_SEND_US);
     return ESP_OK;
 }
 

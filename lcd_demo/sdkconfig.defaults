@@ -3,6 +3,10 @@ CONFIG_WIFI_HOSTNAME="lcd-demo"
 CONFIG_MDNS_ENABLE_CONSOLE_CLI=n
 # Answer requests right away (modem sleep makes the board miss ARP/mDNS broadcasts).
 CONFIG_WIFI_POWER_SAVE=n
+# Screenshot throughput: the 5760 B default (4 segments) stalls send() on every 10 KB chunk while
+# waiting for ACKs (~500 KB/s at ~16 ms RTT). 32 KB measured 1.0-1.5 MB/s. lwIP allocates it from
+# internal RAM only while unacknowledged data is queued.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
 # Dynamic frequency scaling: full speed while the screen is on, 80 MHz while it is off.
 CONFIG_PM_ENABLE=y
 # /api/stats (components/sysstats): per-task run time on the 1 MHz esp_timer, which doesn't change
