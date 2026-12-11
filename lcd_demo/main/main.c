@@ -13,6 +13,7 @@
 #include "jpeg_decoder.h"
 #include "board.h"
 #include "lcd.h"
+#include "font_subpixel.h"
 #include "touch.h"
 #include "homeassistant.h"
 #include "settings.h"
@@ -148,6 +149,23 @@ static bool benchmark(const char *mode)
         if (!flush_display()) return false;
     }
     log_draw_time("Benchmark atkinson16 25 chars", start, 10);
+
+    // The same string in the mono font and each subpixel font (RGB4 glyph data, per-channel blend).
+    static const struct { const char *label; const font_t *font; } subpixel_fonts[] = {
+        { "Benchmark atkinson16 mono 25 chars", &font_atkinson16_mono },
+        { "Benchmark atkinson16 lcd_rgb 25 chars", &font_atkinson16_lcd_rgb },
+        { "Benchmark atkinson16 lcd_bgr 25 chars", &font_atkinson16_lcd_bgr },
+        { "Benchmark atkinson16 lcdv_rgb 25 chars", &font_atkinson16_lcdv_rgb },
+        { "Benchmark atkinson16 lcdv_bgr 25 chars", &font_atkinson16_lcdv_bgr },
+    };
+    for (int f = 0; f < sizeof(subpixel_fonts) / sizeof(subpixel_fonts[0]); f++) {
+        start = start_timing();
+        for (int i = 0; i < 10; i++) {
+            lcd_text_font(4, 20, "The quick brown fox jumps", subpixel_fonts[f].font, LCD_WHITE, LCD_BLACK);
+            if (!flush_display()) return false;
+        }
+        log_draw_time(subpixel_fonts[f].label, start, 10);
+    }
 
     start = start_timing();
     for (int i = 0; i < 10; i++) {
@@ -560,6 +578,108 @@ static void show_gamma(void)
         lcd_text_font(x + (52 - lcd_text_font_width(patches[i].label, &font_atkinson12)) / 2, 223,
                       patches[i].label, &font_atkinson12, LCD_WHITE, LCD_BLACK);
     }
+}
+
+// ---- Line test page: 1 px lines cycling red, green, blue, white, black; tap toggles direction ----
+
+#define TEST_RED    0xF800
+#define TEST_GREEN  0x07E0
+#define TEST_BLUE   0x001F
+#define TEST_WHITE  0xFFFF
+#define TEST_BLACK  0x0000
+
+static const uint16_t LINE_PATTERN[] = { TEST_RED, TEST_GREEN, TEST_BLUE, TEST_WHITE, TEST_BLACK };
+#define LINE_PATTERN_LEN ((int)(sizeof(LINE_PATTERN) / sizeof(LINE_PATTERN[0])))
+
+static bool s_lines_vertical;
+
+static void show_lines(void)
+{
+    // No text: the whole screen is the pattern.
+    if (s_lines_vertical) {
+        static uint16_t row[320];
+        for (int x = 0; x < lcd_width(); x++) row[x] = LINE_PATTERN[x % LINE_PATTERN_LEN];
+        for (int y = 0; y < lcd_height(); y++) lcd_bitmap(0, y, lcd_width(), 1, row);
+    } else {
+        for (int y = 0; y < lcd_height(); y++) lcd_rect(0, y, lcd_width(), 1, LINE_PATTERN[y % LINE_PATTERN_LEN]);
+    }
+}
+
+// ---- Pixel grid page: one white pixel every 8 px on black ----
+
+#define PIXEL_GRID_STEP 8
+
+static void show_pixel_grid(void)
+{
+    lcd_fill(TEST_BLACK);
+    static uint16_t row[320];
+    for (int x = 0; x < lcd_width(); x++) row[x] = x % PIXEL_GRID_STEP == 0 ? TEST_WHITE : TEST_BLACK;
+    for (int y = 0; y < lcd_height(); y += PIXEL_GRID_STEP) lcd_bitmap(0, y, lcd_width(), 1, row);
+}
+
+// ---- Subpixel page: the same text in each glyph rendering mode; tap or swipe up/down for the next ----
+
+// Every mode draws the same strings, sizes, positions and colors; only the font's rasterization
+// changes. Grayscale is the committed baseline fonts, 1-bit mono the sharpness reference (no
+// antialiasing), and the others are FONT_FORMAT_RGB4 fonts for one panel stripe layout (components/font/include/font_subpixel.h).
+static const struct {
+    const char *name;
+    const font_t *f12, *f14, *f16, *f24, *b16;
+} SUBPIXEL_MODES[] = {
+    { "Grayscale", &font_atkinson12, &font_atkinson14, &font_atkinson16, &font_atkinson24, &font_atkinson_bold16 },
+    { "1-bit mono", &font_atkinson12_mono, &font_atkinson14_mono, &font_atkinson16_mono, &font_atkinson24_mono,
+      &font_atkinson_bold16_mono },
+    { "Horizontal RGB", &font_atkinson12_lcd_rgb, &font_atkinson14_lcd_rgb, &font_atkinson16_lcd_rgb,
+      &font_atkinson24_lcd_rgb, &font_atkinson_bold16_lcd_rgb },
+    { "Horizontal BGR", &font_atkinson12_lcd_bgr, &font_atkinson14_lcd_bgr, &font_atkinson16_lcd_bgr,
+      &font_atkinson24_lcd_bgr, &font_atkinson_bold16_lcd_bgr },
+    { "Vertical RGB", &font_atkinson12_lcdv_rgb, &font_atkinson14_lcdv_rgb, &font_atkinson16_lcdv_rgb,
+      &font_atkinson24_lcdv_rgb, &font_atkinson_bold16_lcdv_rgb },
+    { "Vertical BGR", &font_atkinson12_lcdv_bgr, &font_atkinson14_lcdv_bgr, &font_atkinson16_lcdv_bgr,
+      &font_atkinson24_lcdv_bgr, &font_atkinson_bold16_lcdv_bgr },
+};
+#define SUBPIXEL_MODE_COUNT ((int)(sizeof(SUBPIXEL_MODES) / sizeof(SUBPIXEL_MODES[0])))
+
+static int s_subpixel_mode;
+
+static void show_subpixel(void)
+{
+    const uint16_t midnight = LCD_RGB(14, 18, 30), accent = LCD_RGB(0, 170, 255);
+    const uint16_t red = LCD_RGB(200, 30, 40), yellow = LCD_RGB(255, 214, 0), blue = LCD_RGB(0, 90, 200);
+    const typeof(SUBPIXEL_MODES[0]) *m = &SUBPIXEL_MODES[s_subpixel_mode];
+
+    // Header: always the grayscale fonts, so only the test text changes between modes.
+    lcd_rect(0, 0, lcd_width(), 26, midnight);
+    char title[40];
+    snprintf(title, sizeof(title), "%d/%d  %s", s_subpixel_mode + 1, SUBPIXEL_MODE_COUNT, m->name);
+    lcd_text_font(6, 1, title, &font_atkinson_bold18, LCD_WHITE, midnight);
+    const char *hint = "tap / swipe up";
+    lcd_text_font(lcd_width() - 6 - lcd_text_font_width(hint, &font_atkinson12), 6, hint, &font_atkinson12,
+                  LCD_RGB(150, 156, 170), midnight);
+
+    static const char *const line12 = "Wi-Fi 192.168.1.42 | Brightness 64% | 2700 K";
+    static const char *const line14 = "The quick brown fox jumps over the lazy dog.";
+    static const char *const line16 = "0123456789 Il1| O0Q AVWXYZ vwxyz";
+    const struct { int y, h; uint16_t bg; } bands[] = {
+        { 26, 60, LCD_WHITE }, { 86, 60, LCD_BLACK }, { 146, 23, midnight }, { 169, 23, accent },
+        { 192, 18, LCD_WHITE }, { 210, 30, blue },
+    };
+    for (int i = 0; i < 6; i++) lcd_rect(0, bands[i].y, lcd_width(), bands[i].h, bands[i].bg);
+
+    const int64_t start = esp_timer_get_time();
+    for (int i = 0; i < 2; i++) {   // black on white, then white on black
+        const int y = 28 + 60 * i;
+        const uint16_t fg = i ? LCD_WHITE : LCD_BLACK, bg = i ? LCD_BLACK : LCD_WHITE;
+        lcd_text_font(4, y, line12, m->f12, fg, bg);
+        lcd_text_font(4, y + 16, line14, m->f14, fg, bg);
+        lcd_text_font(4, y + 35, line16, m->f16, fg, bg);
+    }
+    lcd_text_font(4, 147, "Living room lamp  On  Gamma: Adafruit", m->f16, accent, midnight);
+    lcd_text_font(4, 170, "Screen off   Slow CPU   OK   Cancel", m->b16, LCD_BLACK, accent);
+    lcd_text_font(4, 193, "()[]{}<>/\\;:'\"-_=+~^`,.!?@#$%&* sfteckg", m->f12, red, LCD_WHITE);
+    lcd_text_font(4, 210, "Hamburgefonstiv 3.14", m->f24, yellow, blue);
+    ESP_LOGI(TAG, "Subpixel %s: 10 text lines queued/rendered in %" PRId64 " us", m->name,
+             esp_timer_get_time() - start);
 }
 
 // ---- Fonts page: every font in one color pair; tap for the next pair ----
@@ -1541,8 +1661,8 @@ static void screen_off(void)
 
 static bool gallery(void)
 {
-    enum { PAGE_PHOTO, PAGE_RINGS, PAGE_GAMMA, PAGE_WIDGETS, PAGE_FONTS, PAGE_THEMES, PAGE_HOME, PAGE_POWER, PAGE_COUNT };
-    static const char *const names[] = { "Cosmic Cliffs", "RGB rings", "Gamma", "Widgets", "Fonts", "Themes", "Home",
+    enum { PAGE_PHOTO, PAGE_RINGS, PAGE_GAMMA, PAGE_LINES, PAGE_PIXELS, PAGE_WIDGETS, PAGE_FONTS, PAGE_SUBPIXEL, PAGE_THEMES, PAGE_HOME, PAGE_POWER, PAGE_COUNT };
+    static const char *const names[] = { "Cosmic Cliffs", "RGB rings", "Gamma", "Lines", "Pixel grid", "Widgets", "Fonts", "Subpixel", "Themes", "Home",
                                          "Power" };
     static int page = PAGE_PHOTO;
     int x, y;
@@ -1553,7 +1673,10 @@ static bool gallery(void)
         switch (page) {
         case PAGE_WIDGETS: show_widgets(); break;
         case PAGE_FONTS:   show_fonts(); break;
+        case PAGE_SUBPIXEL: show_subpixel(); break;
         case PAGE_GAMMA:   show_gamma(); break;
+        case PAGE_LINES:   show_lines(); break;
+        case PAGE_PIXELS:  show_pixel_grid(); break;
         case PAGE_THEMES:  show_themes(); break;
         case PAGE_HOME:    update_home(true); break;
         case PAGE_POWER:   show_power(); break;
@@ -1571,7 +1694,8 @@ static bool gallery(void)
             }
         }
         if (!flush_display()) return false;
-        ESP_LOGI(TAG, "Gallery: %s", names[page]);
+        ESP_LOGI(TAG, "Gallery: %s%s", names[page],
+                 page == PAGE_LINES ? (s_lines_vertical ? " (vertical)" : " (horizontal)") : "");
 
         bool redraw = false;
         while (!redraw) {
@@ -1644,6 +1768,14 @@ static bool gallery(void)
                     esp_err_t gerr = lcd_set_gamma((lcd_get_gamma() + 1) % lcd_gamma_count());
                     ESP_LOGI(TAG, "Gamma: %s (%s)", lcd_gamma_name(lcd_get_gamma()), esp_err_to_name(gerr));
                     redraw = true;
+                } else if (page == PAGE_PIXELS) {
+                    // A tap does nothing here, so the test pattern stays up.
+                } else if (page == PAGE_LINES) {
+                    s_lines_vertical = !s_lines_vertical;
+                    redraw = true;
+                } else if (page == PAGE_SUBPIXEL) {
+                    s_subpixel_mode = (s_subpixel_mode + 1) % SUBPIXEL_MODE_COUNT;
+                    redraw = true;
                 } else if (page == PAGE_FONTS) {
                     s_pair = (s_pair + 1) % PAIR_COUNT;
                     redraw = true;
@@ -1678,7 +1810,11 @@ static bool gallery(void)
                 }
                 continue;
             }
-            if (page == PAGE_HOME && abs(dy) >= SWIPE_MIN_PX && abs(dy) >= 2 * abs(dx)) {
+            if (page == PAGE_SUBPIXEL && abs(dy) >= SWIPE_MIN_PX && abs(dy) >= 2 * abs(dx)) {
+                // Up: next mode, down: previous (left/right still change pages).
+                s_subpixel_mode = (s_subpixel_mode + (dy < 0 ? 1 : SUBPIXEL_MODE_COUNT - 1)) % SUBPIXEL_MODE_COUNT;
+                redraw = true;
+            } else if (page == PAGE_HOME && abs(dy) >= SWIPE_MIN_PX && abs(dy) >= 2 * abs(dx)) {
                 const int next = s_home_page + (dy < 0 ? 1 : -1);
                 if (next >= 0 && next * HOME_ROWS < ha_entity_count()) {
                     s_home_page = next;

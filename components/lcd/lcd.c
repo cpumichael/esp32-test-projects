@@ -914,7 +914,15 @@ void lcd_bitmap1(int x, int y, int w, int h, const uint8_t *bits, uint16_t fg, i
     draw_rows(x, y, w, h, bitmap1_row, &c);
 }
 
-typedef struct { const char *s; const font_t *f; int x, y; uint16_t pal[16]; } text_ctx_t;
+// pal: A4 coverage -> blended pixel. chan: RGB4 coverage -> that channel's bits of the blended
+// pixel (same blend565 math, so equal R, G and B coverage gives exactly the pal color).
+// Both hold panel byte order; byte swapping commutes with OR, so chan entries OR together.
+typedef struct { const char *s; const font_t *f; int x, y; uint16_t pal[16]; uint16_t chan[3][16]; } text_ctx_t;
+
+static inline unsigned nibble(const uint8_t *bits, unsigned index)
+{
+    return (bits[index >> 1] >> ((index & 1) ? 0 : 4)) & 0x0F;
+}
 
 static void text_row(uint16_t *dst, int y, int x0, int x1, bool have_pixels, void *arg)
 {
@@ -932,6 +940,14 @@ static void text_row(uint16_t *dst, int y, int x0, int x1, bool have_pixels, voi
         const int from = gx < x0 ? (int)(x0 - gx) : 0;
         const int to = gx + g->w > x1 ? (int)(x1 - gx) : g->w;
         const uint8_t *bits = c->f->bitmap + g->offset;
+        if (c->f->format == FONT_FORMAT_RGB4) {
+            unsigned index = (unsigned)(r * g->w + from) * 3;
+            for (int px = from; px < to; px++, index += 3) {
+                const unsigned cr = nibble(bits, index), cg = nibble(bits, index + 1), cb = nibble(bits, index + 2);
+                if (cr | cg | cb) dst[gx + px - x0] = c->chan[0][cr] | c->chan[1][cg] | c->chan[2][cb];
+            }
+            continue;
+        }
         int index = r * g->w + from;
         for (int px = from; px < to; px++, index++) {
             const unsigned a = (bits[index >> 1] >> ((index & 1) ? 0 : 4)) & 0x0F;
@@ -968,7 +984,13 @@ int lcd_text_font(int x, int y, const char *s, const font_t *f, uint16_t fg, uin
     if (left < right) {
         text_ctx_t c = { .s = s, .f = f, .x = x, .y = y };
         for (int a = 0; a < 16; a++) {
-            c.pal[a] = swap16(blend565(fg, bg, (unsigned)(a * 32 + 7) / 15));
+            const uint16_t mix = blend565(fg, bg, (unsigned)(a * 32 + 7) / 15);
+            c.pal[a] = swap16(mix);
+            if (f->format == FONT_FORMAT_RGB4) {
+                c.chan[0][a] = swap16(mix & 0xF800);
+                c.chan[1][a] = swap16(mix & 0x07E0);
+                c.chan[2][a] = swap16(mix & 0x001F);
+            }
         }
         draw_rows((int)left, y, (int)(right - left), f->height, text_row, &c);
     }
