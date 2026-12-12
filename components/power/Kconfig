@@ -1,0 +1,25 @@
+menu "Power management (power component)"
+
+    config POWER_IDLE_TIMEOUT_S
+        int "Seconds without user interaction before the idle state"
+        range 5 3600
+        default 60
+        help
+            Initial inactivity timeout. Apps can change it at runtime with power_set_timeout_s().
+
+    config POWER_AUTO_DEFAULT
+        bool "Automatic power management on by default"
+        default y
+        help
+            Initial value of power_init()'s auto mode when the app has no saved preference.
+            Off: the CPU stays at its maximum frequency and light sleep is disabled (for A/B
+            power measurements).
+
+    config POWER_IDLE_MIN_MHZ
+        int "Minimum CPU frequency while idle (MHz)"
+        default 80
+        help
+            Dynamic frequency scaling lower bound in the idle state. Must be a frequency the
+            chip supports (ESP32/ESP32-S3: 80, 160, 240; ESP32-C6: 80, 120, 160).
+
+endmenu

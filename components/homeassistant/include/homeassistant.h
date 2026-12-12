@@ -21,6 +21,10 @@ bool ha_entity_get(int i, ha_entity_t *out);
 
 // Bumped whenever a cached state changes, so a UI knows to redraw.
 uint32_t ha_generation(void);
+// Call cb whenever the generation bumps (state change, pending change, connect/disconnect),
+// so a UI can sleep until something changes. cb runs in the HA tasks under an internal lock:
+// it must be quick and must not block or call back into this component. Set before ha_start.
+void ha_set_change_callback(void (*cb)(void *arg), void *arg);
 
 // Once Wi-Fi is up, connect, authenticate and subscribe to every entity; states then
 // update as Home Assistant pushes them. Reconnects on its own. A failed startup can be retried.

@@ -184,7 +184,7 @@ BaseType_t xTaskCreate(TaskHandle_t fn, const char *name, unsigned stack, void *
 
 void vTaskDelay(TickType_t ticks) { now_ms += ticks; }
 void vTaskDelete(TaskHandle_t task) {}
-bool wifi_is_connected(void) { return now_ms > 0; }
+void wifi_wait_connected(void) { if (!now_ms) now_ms = 500; }
 int64_t esp_timer_get_time(void) { return now_ms * 1000; }
 esp_err_t esp_crt_bundle_attach(void *conf) { return ESP_OK; }
 const char *esp_err_to_name(esp_err_t err) { return "test error"; }

@@ -17,6 +17,7 @@ CONFIG_BOARD_NAME="Freenove FNK0104B (ESP32-S3 + ILI9341)"
 CONFIG_BOARD_LED_TYPE_WS2812=y
 CONFIG_BOARD_LED_GPIO=42
 CONFIG_BOARD_EXT_LED_GPIO=-1
+CONFIG_BOARD_BOOT_BUTTON_GPIO=0
 # PIR: GPIO21 is not used by anything on the board (unconfirmed whether it's broken out).
 CONFIG_BOARD_PIR_GPIO=21
 # Analog input: battery voltage through a /2 divider.

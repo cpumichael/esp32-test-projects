@@ -13,6 +13,7 @@
 #define BOARD_LED_GPIO     (-1)
 #endif
 #define BOARD_EXT_LED_GPIO CONFIG_BOARD_EXT_LED_GPIO
+#define BOARD_BOOT_BUTTON_GPIO CONFIG_BOARD_BOOT_BUTTON_GPIO
 #define BOARD_PIR_GPIO     CONFIG_BOARD_PIR_GPIO
 #define BOARD_ADC_GPIO     CONFIG_BOARD_ADC_GPIO
 #define BOARD_ADC_CAL_BUTTON_GPIO CONFIG_BOARD_ADC_CAL_BUTTON_GPIO
@@ -50,3 +51,10 @@ esp_err_t board_radio_init(void);
 
 // Log board name, chip model, core count, revision and flash size.
 void board_log_chip_info(void);
+
+// Keep a pin's normal configuration (output level, pulls, peripheral signal) during light
+// sleep. With CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND / CONFIG_PM_SLP_DISABLE_GPIO, ESP-IDF
+// isolates every pin in sleep (output off, floating), which would float display control
+// lines, reset lines and LED data. Drivers call this for the pins they own. No-op for
+// pins < 0 and on targets without GPIO sleep switching.
+void board_gpio_keep_in_sleep(int pin);

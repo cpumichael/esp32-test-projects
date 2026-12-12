@@ -38,6 +38,11 @@ menu "Board"
             GPIO driving an external LED through a 220-330 ohm resistor to GND.
             Driven together with the onboard LED.
 
+    config BOARD_BOOT_BUTTON_GPIO
+        int "Active-low BOOT button for the LCD canvas (-1 = unused)"
+        range -1 48
+        default -1
+
     config BOARD_PIR_GPIO
         int "PIR sensor output GPIO"
         range 0 48

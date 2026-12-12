@@ -10,6 +10,7 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/event_groups.h"
 #include "mdns.h"
 #include "nvs_flash.h"
 
@@ -37,6 +38,19 @@ typedef struct {
 // needs under the lock, then release it before scans, logging, or driver calls.
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static esp_ip4_addr_t s_ip;
+static void (*s_changed)(void);
+static EventGroupHandle_t s_status;
+#define HAS_IP BIT0
+
+void wifi_wait_connected(void)
+{
+    xEventGroupWaitBits(s_status, HAS_IP, pdFALSE, pdTRUE, portMAX_DELAY);
+}
+
+void wifi_set_change_callback(void (*callback)(void))
+{
+    s_changed = callback;
+}
 static bool s_associated;
 static uint32_t s_disconnects;
 static uint32_t s_retry_ms = RETRY_MIN_MS;
@@ -194,6 +208,8 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         s_disconnects++;
         note_failure(d->bssid);
         taskEXIT_CRITICAL(&s_lock);
+        xEventGroupClearBits(s_status, HAS_IP);
+        if (s_changed) s_changed();
         ESP_LOGW(TAG, "Disconnected (reason %d, AP " MAC_FMT ", RSSI %d dBm)",
                  d->reason, MAC_ARGS(d->bssid), d->rssi);
         xTaskNotify(s_reconnect_task, STA_DISCONNECTED, eSetBits);
@@ -222,6 +238,9 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
     }
     taskEXIT_CRITICAL(&s_lock);
 
+    if (id == IP_EVENT_STA_GOT_IP) xEventGroupSetBits(s_status, HAS_IP);
+    else xEventGroupClearBits(s_status, HAS_IP);
+    if (s_changed) s_changed();
     if (id == IP_EVENT_STA_LOST_IP) {
         ESP_LOGW(TAG, "Station lost its IPv4 address");
     } else {
@@ -304,6 +323,8 @@ esp_err_t wifi_start(void)
     ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), destroy_netif, TAG, "Set station mode");
     ESP_GOTO_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &cfg), destroy_netif, TAG, "Set station configuration");
 
+    if (!s_status) s_status = xEventGroupCreate();
+    ESP_GOTO_ON_FALSE(s_status, ESP_ERR_NO_MEM, destroy_netif, TAG, "Could not create station status group");
     const BaseType_t created = xTaskCreate(reconnect_task, "wifi_reconnect", 4096, NULL, 5, &s_reconnect_task);
     ESP_GOTO_ON_FALSE(created == pdPASS, ESP_ERR_NO_MEM, destroy_netif, TAG, "Could not create reconnect task");
 
@@ -368,4 +389,9 @@ bool wifi_ip_copy(char out[WIFI_IP_STR_SIZE])
     }
     snprintf(out, WIFI_IP_STR_SIZE, IPSTR, IP2STR(&ip));
     return true;
+}
+
+esp_err_t wifi_set_power_save(bool on)
+{
+    return esp_wifi_set_ps(on ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
 }

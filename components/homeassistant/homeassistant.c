@@ -44,6 +44,16 @@ static SemaphoreHandle_t s_lock;     // guards s_entities' cached state, s_gener
 static SemaphoreHandle_t s_call_mx;  // one service call at a time
 static SemaphoreHandle_t s_call_done;
 static uint32_t s_generation;
+static void (*s_change_cb)(void *);
+static void *s_change_arg;
+
+// Every generation bump goes through here so a UI can block on the change callback instead
+// of polling. Callers hold s_lock (except during init), so the callback must not block.
+static void bump_generation(void)
+{
+    s_generation++;
+    if (s_change_cb) s_change_cb(s_change_arg);
+}
 static QueueHandle_t s_cmds;         // CMD(i, op) items for the worker task
 #define CMD(i, op)  ((i) * 2 + (op))
 enum { OP_TOGGLE, OP_LIGHT };
@@ -149,7 +159,7 @@ bool ha_entity_get(int i, ha_entity_t *out)
 // redraws its online/offline indication. Call with s_lock held.
 static void set_state_locked(ws_state_t st)
 {
-    if ((s_state == ST_READY) != (st == ST_READY)) s_generation++;
+    if ((s_state == ST_READY) != (st == ST_READY)) bump_generation();
     s_state = st;
 }
 
@@ -191,7 +201,7 @@ static void show_locked(int i)
     e->has_value = r->has_value;
     e->value = r->value;
     snprintf(e->text, sizeof(e->text), "%s", r->text);
-    if (changed) s_generation++;
+    if (changed) bump_generation();
 }
 
 // End a pending toggle and show HA's real state. Call with s_lock held.
@@ -199,7 +209,7 @@ static void settle_locked(int i)
 {
     if (!s_entities[i].pending) return;
     s_entities[i].pending = false;
-    s_generation++;   // the pending mark goes away even if the state matches
+    bump_generation();   // the pending mark goes away even if the state matches
     show_locked(i);
 }
 
@@ -216,7 +226,7 @@ static void publish(uint32_t mask)
             ha_core_light(&s_entities[i], &s_raw[i], &l);
             if (memcmp(&l, &s_entities[i].light, sizeof(l)) != 0) {
                 s_entities[i].light = l;
-                s_generation++;
+                bump_generation();
             }
         }
         s_real_valid[i] = s_raw[i].has_state;
@@ -431,7 +441,7 @@ esp_err_t ha_toggle(int i)
     s_expect[i] = !e->on;
     s_deadline_us[i] = esp_timer_get_time() + PENDING_US;
     e->pending = true;
-    s_generation++;
+    bump_generation();
     show_locked(i);
     xSemaphoreGive(s_lock);
 
@@ -478,7 +488,7 @@ esp_err_t ha_light_set(int i, const ha_light_cmd_t *cmd)
         const int item = CMD(i, OP_LIGHT);
         if (xQueueSend(s_cmds, &item, 0) == pdTRUE) {
             s_light_queued[i] = true;
-            if (!s_light_status[i].busy) s_generation++;
+            if (!s_light_status[i].busy) bump_generation();
             s_light_status[i].busy = true;
         } else {
             err = ESP_ERR_NO_MEM;
@@ -535,7 +545,7 @@ static void cmd_task(void *arg)
                 status->failed &= ~replaced;
                 if (err != ESP_OK) status->failed |= cmd.set;
                 status->busy = s_light_queued[i];
-                if (!status->busy || status->failed != before) s_generation++;
+                if (!status->busy || status->failed != before) bump_generation();
                 xSemaphoreGive(s_lock);
             }
         }
@@ -598,7 +608,7 @@ static void start_task(void *arg)
 {
     // Wait for the first Wi-Fi connection; after that the client reconnects on its own.
     for (;;) {
-        while (!wifi_is_connected()) vTaskDelay(pdMS_TO_TICKS(500));
+        wifi_wait_connected();
         const esp_err_t err = start_client();
         if (err == ESP_OK) break;
         ESP_LOGE(TAG, "Home Assistant startup failed: %s", esp_err_to_name(err));
@@ -621,4 +631,10 @@ esp_err_t ha_start(void)
     const esp_err_t err = s_started ? ESP_OK : ESP_ERR_NO_MEM;
     xSemaphoreGive(s_lock);
     return err;
+}
+
+void ha_set_change_callback(void (*cb)(void *arg), void *arg)
+{
+    s_change_arg = arg;
+    s_change_cb = cb;
 }

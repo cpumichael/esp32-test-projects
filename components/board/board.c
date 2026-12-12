@@ -11,6 +11,7 @@
 #if CONFIG_BOARD_LED_TYPE_WS2812
 #include "driver/rmt_tx.h"
 #include "hal/rmt_ll.h"
+#include "soc/soc_caps.h"
 #endif
 
 static const char *TAG = "board";
@@ -223,6 +224,7 @@ void board_leds_init(void)
         const esp_err_t err = ws2812_init();
 #endif
         if (err == ESP_OK) {
+            board_gpio_keep_in_sleep(BOARD_LED_GPIO);   // a floating WS2812 data line latches noise
             s_led_ready = true;
             s_led_state = LED_OFF;
         } else {
@@ -234,6 +236,7 @@ void board_leds_init(void)
         esp_err_t err = validate_output(PIN_EXT_LED);
         if (err == ESP_OK) err = gpio_output_init(BOARD_EXT_LED_GPIO, false);
         if (err == ESP_OK) {
+            board_gpio_keep_in_sleep(BOARD_EXT_LED_GPIO);
             s_ext_led_ready = true;
             s_ext_led_state = LED_OFF;
         } else {
@@ -304,4 +307,13 @@ void board_log_chip_info(void)
     } else {
         ESP_LOGW(TAG, "Flash size unavailable: %s", esp_err_to_name(err));
     }
+}
+
+void board_gpio_keep_in_sleep(int pin)
+{
+#if SOC_GPIO_SUPPORT_SLP_SWITCH
+    if (pin >= 0 && GPIO_IS_VALID_GPIO(pin)) gpio_sleep_sel_dis(pin);
+#else
+    (void)pin;
+#endif
 }
