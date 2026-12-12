@@ -5,8 +5,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/semphr.h"
-#include "driver/gpio.h"
+#include "ui_input.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
@@ -27,8 +26,6 @@ static const char *TAG = "lcd_demo";
 extern const uint8_t cosmic_cliffs_start[] asm("_binary_cosmic_cliffs_jpg_start");
 extern const uint8_t cosmic_cliffs_end[] asm("_binary_cosmic_cliffs_jpg_end");
 
-#define BOOT_BUTTON_GPIO 0   // the BOOT button doubles as a GPIO after boot; clears the screen
-#define POLL_MS          20
 #define DOT_R            6
 #define SWIPE_MIN_PX     42
 #define TAP_SLOP_PX      12
@@ -41,70 +38,8 @@ static void delay_ms(int ms)
     vTaskDelay(pdMS_TO_TICKS(ms));
 }
 
-// After a read error, ignore further down samples until the controller confirms release.
-// Every finger-down sample is user interaction for the power component.
-static touch_state_t poll_gesture(int *x, int *y, int *raw_x, int *raw_y)
-{
-    static bool cancelled;
-    ui_stage("touch");
-    int64_t sample = esp_timer_get_time();
-    const touch_state_t state = touch_poll(x, y, raw_x, raw_y);
-    ui_sample(sample, state == TOUCH_DOWN, state == TOUCH_ERROR);
-    ui_stage("dispatch");
-    if (state == TOUCH_ERROR) cancelled = true;
-    if (state == TOUCH_UP) cancelled = false;
-    if (state == TOUCH_DOWN) power_activity();
-    return cancelled ? TOUCH_ERROR : state;
-}
-
-// ---- Waiting for input without keeping the chip awake ----
-
-#define IDLE_WAKE_MS      30000   // idle: longest block without an event (a safety net)
-#define HOME_IDLE_WAKE_MS 5000    // idle on Home: also notice Wi-Fi changes that HA doesn't report
-#define IDLE_POLL_MS      200     // idle without a touch interrupt: slow polling
-
-// Given by the touch INT and BOOT ISRs and by Home Assistant state changes.
-static SemaphoreHandle_t s_ui_event;
-static bool s_boot_irq;
-
-static void ui_event_from_isr(void *arg)
-{
-    BaseType_t woken = pdFALSE;
-    xSemaphoreGiveFromISR(s_ui_event, &woken);
-    if (woken) portYIELD_FROM_ISR();
-}
-
-static void ui_event(void *arg)
-{
-    xSemaphoreGive(s_ui_event);
-}
-
-static void boot_isr(void *arg)
-{
-    gpio_intr_disable(BOOT_BUTTON_GPIO);   // level interrupt: masked until wait_input arms it
-    ui_event_from_isr(arg);
-}
-
-// Pause between input polls. Interactive: POLL_MS, as before. Idle: block until the touch
-// interrupt (and BOOT, if asked), a Home Assistant change or idle_ms, so FreeRTOS can enter
-// automatic light sleep. The caller then polls touch as usual, so the touch that ends the
-// wait is processed normally rather than swallowed as a wakeup.
-static void wait_input(int idle_ms, bool boot_button)
-{
-    if (!power_is_idle() || !s_ui_event) {
-        delay_ms(POLL_MS);
-        return;
-    }
-    if (!touch_irq_ready()) {
-        delay_ms(IDLE_POLL_MS);
-        return;
-    }
-    touch_irq_arm();   // fires at once if the finger is already down
-    if (boot_button && s_boot_irq) gpio_intr_enable(BOOT_BUTTON_GPIO);
-    ui_stage("idle_wait");
-    xSemaphoreTake(s_ui_event, pdMS_TO_TICKS(idle_ms));
-    if (boot_button && s_boot_irq) gpio_intr_disable(BOOT_BUTTON_GPIO);
-}
+static void ui_event(void *arg) { ui_signal(UPDATE_HA); }
+static void wifi_event(void) { ui_signal(UPDATE_WIFI); }
 
 static void center_text(int y, const char *s, int scale, uint16_t fg, uint16_t bg)
 {
@@ -843,116 +778,20 @@ static void show_themes(void)
     lcd_text_font(16, 222, "Tap: next theme | title: redraw | hold slider: sweep", &font_atkinson12, T->dim, T->bg);
 }
 
-// Track a press on button `draw` whose touch area is `hit` (often the same box): pressed
-// while the finger is in `hit`, normal when it slides off. Returns 1 if released inside,
-// 0 if not, -1 on a display error.
-static int track_press_hit(box_t draw, box_t hit, const char *label, int style, int x, int y)
-{
-    bool shown = true;
-    draw_button(draw, label, style, true);
-    if (!flush_display()) return -1;
-    bool inside = true;
-    touch_state_t touch;
-    do {
-        inside = in_box(hit, x, y);
-        if (inside != shown) {
-            shown = inside;
-            draw_button(draw, label, style, shown);
-            if (!flush_display()) return -1;
-        }
-        delay_ms(POLL_MS);
-    } while ((touch = poll_gesture(&x, &y, NULL, NULL)) == TOUCH_DOWN);
-    if (shown) {
-        draw_button(draw, label, style, false);
-        if (!flush_display()) return -1;
-    }
-    return touch == TOUCH_UP && inside ? 1 : 0;
-}
-
-static int track_press(box_t b, const char *label, int style, int x, int y)
-{
-    return track_press_hit(b, b, label, style, x, y);
-}
-
-// Visual check: sweep the knob 1 -> 100 -> 1 three times without touching the backlight.
-static bool slider_sweep(void)
-{
-    ESP_LOGI(TAG, "Slider sweep");
-    int shown = slider_percent();
-    for (int pass = 0; pass < 6; pass++) {
-        for (int i = 0; i < 99; i++) {
-            int percent = pass % 2 ? 100 - i : SLIDER_MIN + i;
-            if (percent == shown) continue;
-            draw_slider(percent, shown);
-            if (!flush_display()) return false;
-            shown = percent;
-            delay_ms(10);
-        }
-    }
-    draw_slider(slider_percent(), shown);
-    ESP_LOGI(TAG, "Slider sweep done");
-    return flush_display();
-}
-
 #define LONG_PRESS_MS 800
 
-static bool slider_set_brightness(int percent, int *shown)
+static void slider_set_brightness(int percent, int *shown)
 {
     const esp_err_t err = lcd_set_brightness(percent);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Backlight brightness failed: %s", esp_err_to_name(err));
-        return true;
+        return;
     }
     settings_set(SET_BRIGHTNESS, percent);   // RAM only; the settings task writes flash later
     const int applied = slider_percent();
-    if (applied == *shown) return true;
+    if (applied == *shown) return;
     draw_slider(applied, *shown);
     *shown = applied;
-    return flush_display();
-}
-
-// Drag the slider while the finger stays down. Holding still for LONG_PRESS_MS runs the sweep.
-static bool slider_drag(int x)
-{
-    int shown = slider_percent();
-    int attempted = lcd_get_brightness();
-    const int start_x = x;
-    const int64_t start_us = esp_timer_get_time();
-    bool moved = false;
-    int y;
-    touch_state_t touch;
-    do {
-        if (!moved && abs(x - start_x) > TAP_SLOP_PX) moved = true;
-        if (!moved) {
-            if (esp_timer_get_time() - start_us >= LONG_PRESS_MS * 1000) {
-                do {
-                    delay_ms(POLL_MS);
-                    touch = poll_gesture(&x, &y, NULL, NULL);
-                } while (touch == TOUCH_DOWN);
-                return touch == TOUCH_ERROR || slider_sweep();
-            }
-            delay_ms(POLL_MS);
-            continue;
-        }
-        int percent = SLIDER_MIN + (x - SLIDER_X) * (100 - SLIDER_MIN) / SLIDER_W;
-        if (percent < SLIDER_MIN) percent = SLIDER_MIN;
-        if (percent > 100) percent = 100;
-        if (percent != attempted) {
-            attempted = percent;
-            if (!slider_set_brightness(percent, &shown)) return false;
-        }
-        delay_ms(POLL_MS);
-    } while ((touch = poll_gesture(&x, &y, NULL, NULL)) == TOUCH_DOWN);
-    if (touch == TOUCH_ERROR) return true;
-    if (!moved) {
-        // A short tap jumps the knob to the finger.
-        int percent = SLIDER_MIN + (start_x - SLIDER_X) * (100 - SLIDER_MIN) / SLIDER_W;
-        if (percent < SLIDER_MIN) percent = SLIDER_MIN;
-        if (percent > 100) percent = 100;
-        if (!slider_set_brightness(percent, &shown)) return false;
-    }
-    ESP_LOGI(TAG, "Brightness %d%%", lcd_get_brightness());
-    return true;
 }
 
 // ---- Home page: Home Assistant entities from ha_entities.json, pushed over the WebSocket API.
@@ -1469,50 +1308,19 @@ static void lp_edit(lp_control_t control, int value)
     if (message != s_lp.message) lp_draw_message();
 }
 
-// Send while dragging, and cancel further samples if the touch controller reports an error.
-static bool lp_drag(const lp_slider_t *s, lp_control_t control, int shown, int x)
-{
-    int y;
-    do {
-        const int v = lp_value_at(s, x);
-        if (v != shown) {
-            shown = v;
-            lp_edit(control, v);
-            if (!flush_display()) return false;
-        }
-        delay_ms(POLL_MS);
-    } while (poll_gesture(&x, &y, NULL, NULL) == TOUCH_DOWN);
-    return true;
-}
-
 static bool lp_near(const lp_slider_t *s, int x, int y)
 {
     return abs(y - s->y) <= 16 && x >= s->x - 16 && x <= s->x + s->w + 16;
 }
 
-// Wait for the finger to lift; returns the total motion and the last point.
-static int lp_release(int sx, int sy, int *ex, int *ey)
-{
-    int x = sx, y = sy, dx = 0, dy = 0;
-    touch_state_t touch;
-    do {
-        dx = x - sx;
-        dy = y - sy;
-        delay_ms(POLL_MS);
-    } while ((touch = poll_gesture(&x, &y, NULL, NULL)) == TOUCH_DOWN);
-    if (touch == TOUCH_ERROR) return -1;
-    *ex = sx + dx;
-    *ey = sy + dy;
-    return abs(dx) + abs(dy);
-}
+static bool light, canvas, asleep, sleep_requested;
 
-// Modal light page for entity i. Returns false on a display error.
-static bool light_page(int i)
+static void light_page(int i)
 {
-    uint32_t gen = ha_generation();
     memset(&s_lp, 0, sizeof(s_lp));
     s_lp.i = i;
-    if (!ha_entity_get(i, &s_lp.e)) return true;
+    if (!ha_entity_get(i, &s_lp.e)) return;
+    light = true;
     const ha_light_t *l = &s_lp.e.light;
     s_lp.confirmed = (lp_values_t){ 100, l->min_kelvin + (l->max_kelvin - l->min_kelvin) / 2, 30, 100 };
     lp_read_confirmed();
@@ -1521,128 +1329,9 @@ static bool light_page(int i)
     s_lp.busy = ha_light_busy(i);
     ESP_LOGI(TAG, "Light page: %s", s_lp.e.id);
     lp_draw_all();
-    if (!flush_display()) return false;
-    for (;;) {
-        int x, y;
-        while (poll_gesture(&x, &y, NULL, NULL) != TOUCH_DOWN) {
-            int wait_ms = IDLE_WAKE_MS;
-            if (s_lp.hold_until_us) {
-                const int64_t left = (s_lp.hold_until_us - esp_timer_get_time()) / 1000 + 1;
-                wait_ms = left < 1 ? 1 : left < wait_ms ? (int)left : wait_ms;
-            }
-            wait_input(wait_ms, false);
-            const uint32_t current_gen = ha_generation();
-            const bool expired = s_lp.hold_until_us && esp_timer_get_time() >= s_lp.hold_until_us;
-            if (current_gen != gen || expired) {
-                gen = current_gen;
-                if (lp_update() && !flush_display()) return false;
-            }
-        }
-        const int sx = x, sy = y;
-        lp_slider_t s;
-        if (lp_has(HA_CTL_BRIGHTNESS) && lp_near((s = lp_bri(), &s), x, y)) {
-            if (!lp_drag(&s, LP_BRIGHTNESS, s_lp.value.bri, x)) return false;
-            continue;
-        }
-        if (s_lp.tab == 0 && lp_has(HA_CTL_COLOR_TEMP) && lp_near((s = lp_kel(), &s), x, y)) {
-            if (!lp_drag(&s, LP_KELVIN, s_lp.value.kelvin, x)) return false;
-            continue;
-        }
-        if (s_lp.tab == 1 && lp_has(HA_CTL_COLOR) && lp_near((s = lp_hue(), &s), x, y)) {
-            if (!lp_drag(&s, LP_HUE, (int)s_lp.value.hue, x)) return false;
-            continue;
-        }
-        if (s_lp.tab == 1 && lp_has(HA_CTL_COLOR) && lp_near((s = lp_sat(), &s), x, y)) {
-            if (!lp_drag(&s, LP_SATURATION, (int)s_lp.value.sat, x)) return false;
-            continue;
-        }
-
-        if (lp_tabs() && sy >= LP_TAB_TOP && sy < LP_TAB_BOTTOM) {
-            // Tabs are views: switching sends nothing to the light. Pressed while the finger
-            // is on the tab's half of the band, switched on release there.
-            const int tab = sx < lcd_width() / 2 ? 0 : 1;
-            const int r = track_press_hit(tab == 0 ? LP_TAB_WHITE : LP_TAB_COLOR, LP_TAB_HIT[tab],
-                                          tab == 0 ? "White" : "Color",
-                                          tab == s_lp.tab ? BTN_PRIMARY : BTN_NEUTRAL, x, y);
-            if (r < 0) return false;
-            if (r == 1 && tab != s_lp.tab) {
-                s_lp.tab = tab;
-                ESP_LOGI(TAG, "Light tab: %s", tab == 0 ? "White" : "Color");
-                lp_draw_tabs();
-                lp_draw_tab_content();
-                lp_draw_title();
-                if (!flush_display()) return false;
-            }
-            continue;
-        }
-
-        // Presets: pressed look while down, applied on release over the button.
-        if (s_lp.tab == 0 && lp_has(HA_CTL_COLOR_TEMP)) {
-            int hit = -1;
-            for (int k = 0; k < 3; k++) if (in_box(LP_PRESETS[k], sx, sy)) hit = k;
-            if (hit >= 0) {
-                const int r = track_press(LP_PRESETS[hit], LP_PRESET_NAMES[hit], BTN_NEUTRAL, x, y);
-                if (r < 0) return false;
-                if (r == 1) {
-                    lp_edit(LP_KELVIN, lp_clamp(LP_PRESET_K[hit], l->min_kelvin, l->max_kelvin));
-                    if (!flush_display()) return false;
-                }
-                continue;
-            }
-        }
-
-        // Swatches: a ring while pressed, applied on release over the swatch.
-        if (s_lp.tab == 1 && lp_has(HA_CTL_COLOR) && abs(sy - LP_SWATCH_Y) <= LP_SWATCH_R + 6) {
-            int hit = -1;
-            for (int k = 0; k < 8; k++) if (abs(sx - lp_swatch_x(k)) <= 19) hit = k;
-            if (hit >= 0) {
-                bool shown = true, inside = true;
-                touch_state_t touch;
-                lp_draw_swatch(hit, true);
-                if (!flush_display()) return false;
-                do {
-                    inside = abs(x - lp_swatch_x(hit)) <= 19 && abs(y - LP_SWATCH_Y) <= LP_SWATCH_R + 6;
-                    if (inside != shown) {
-                        shown = inside;
-                        lp_draw_swatch(hit, shown);
-                        if (!flush_display()) return false;
-                    }
-                    delay_ms(POLL_MS);
-                } while ((touch = poll_gesture(&x, &y, NULL, NULL)) == TOUCH_DOWN);
-                lp_draw_swatch(hit, false);
-                if (touch == TOUCH_UP && inside) {
-                    lp_edit(LP_HUE, LP_SWATCH_HUES[hit]);
-                }
-                if (!flush_display()) return false;
-                continue;
-            }
-        }
-
-        int ex, ey;
-        const int motion = lp_release(sx, sy, &ex, &ey);
-        if (motion < 0) continue;
-        const int dx = ex - sx, dy = ey - sy;
-        if (motion > TAP_SLOP_PX + 8) {
-            if (dx >= SWIPE_MIN_PX && abs(dx) >= 2 * abs(dy)) return true;   // swipe right: back
-            continue;
-        }
-        if (sy < 26) {
-            if (sx < 160) return true;   // back
-            if (sx >= LP_PILL_X - 16) {
-                esp_err_t err = ha_toggle(i);
-                if (err != ESP_OK) ESP_LOGW(TAG, "Toggle %s: %s", s_lp.e.id, esp_err_to_name(err));
-                ha_entity_get(i, &s_lp.e);
-                lp_draw_title();
-                if (!flush_display()) return false;
-            }
-            continue;
-        }
-    }
 }
 
-// ---- Power page: turn the screen off; a touch anywhere turns it back on ----
-
-#define SCREEN_OFF_POLL_MS 100   // touch polling while the screen is off (auto power off)
+// ---- Power page
 #define SCREEN_OFF_CPU_MHZ 80     // reduced CPU clock while the screen is off
 
 static bool s_slow_cpu_on_screen_off = true;
@@ -1671,6 +1360,7 @@ esp_err_t app_power_configure(int auto_on, int timeout_s)
         err = power_set_auto(auto_on != 0);
         if (err == ESP_OK) settings_set(SET_PM_AUTO, auto_on != 0);
     }
+    ui_signal(UPDATE_POWER);
     return err;
 }
 
@@ -1739,196 +1429,130 @@ static void screen_off(void)
     }
     power_idle_now();   // nothing to interact with until the next touch
     ESP_LOGI(TAG, "Screen off, CPU at most %d MHz", slow_cpu ? SCREEN_OFF_CPU_MHZ : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
-    int x, y;
-    while (poll_gesture(&x, &y, NULL, NULL) != TOUCH_DOWN) {
-        if (power_is_idle()) wait_input(IDLE_WAKE_MS, false);
-        else delay_ms(SCREEN_OFF_POLL_MS);   // auto power saving off: poll as before
-    }
-    if (slow_cpu) power_set_cpu_cap(0);
-    err = lcd_sleep(false);
-    if (err != ESP_OK) ESP_LOGW(TAG, "Screen on failed: %s", esp_err_to_name(err));
-    else ESP_LOGI(TAG, "Screen on");
-    while (poll_gesture(&x, &y, NULL, NULL) == TOUCH_DOWN) {
-        delay_ms(POLL_MS);
-    }
+    asleep = true;
 }
 
-static bool gallery(void)
-{
-    enum { PAGE_PHOTO, PAGE_RINGS, PAGE_GAMMA, PAGE_LINES, PAGE_PIXELS, PAGE_WIDGETS, PAGE_FONTS, PAGE_SUBPIXEL, PAGE_THEMES, PAGE_HOME, PAGE_POWER, PAGE_COUNT };
-    static const char *const names[] = { "Cosmic Cliffs", "RGB rings", "Gamma", "Lines", "Pixel grid", "Widgets", "Fonts", "Subpixel", "Themes", "Home",
+enum { PAGE_PHOTO, PAGE_RINGS, PAGE_GAMMA, PAGE_LINES, PAGE_PIXELS, PAGE_WIDGETS, PAGE_FONTS, PAGE_SUBPIXEL, PAGE_THEMES, PAGE_HOME, PAGE_POWER, PAGE_COUNT };
+static const char *const names[] = { "Cosmic Cliffs", "RGB rings", "Gamma", "Lines", "Pixel grid", "Widgets", "Fonts", "Subpixel", "Themes", "Home",
                                          "Power" };
-    static int page = PAGE_PHOTO;
-    int x, y;
-    while (true) {
-        uint32_t home_gen = page == PAGE_HOME ? ha_generation() : 0;
-        bool home_wifi = page == PAGE_HOME && wifi_is_connected();
-        esp_err_t err = ESP_OK;
-        switch (page) {
-        case PAGE_WIDGETS: show_widgets(); break;
-        case PAGE_FONTS:   show_fonts(); break;
-        case PAGE_SUBPIXEL: show_subpixel(); break;
-        case PAGE_GAMMA:   show_gamma(); break;
-        case PAGE_LINES:   show_lines(); break;
-        case PAGE_PIXELS:  show_pixel_grid(); break;
-        case PAGE_THEMES:  show_themes(); break;
-        case PAGE_HOME:    update_home(true); break;
-        case PAGE_POWER:   show_power(); break;
-        default:
-            err = page == PAGE_PHOTO ? show_photo() : show_gradients();
-            if (err == ESP_OK) {
-                center_text(lcd_height() - 11,
-                            page == PAGE_PHOTO ? "Cosmic Cliffs | Swipe left | Tap to draw"
-                                               : "RGB rings | Swipe left/right | Tap to draw",
-                            1, LCD_WHITE, LCD_BLACK);
-            } else {
-                ESP_LOGW(TAG, "Could not show gallery page: %s", esp_err_to_name(err));
-                lcd_fill(LCD_BLACK);
-                center_text(110, "Tap to draw | Swipe for more", 2, LCD_WHITE, LCD_BLACK);
-            }
-        }
-        if (!flush_display()) return false;
-        ESP_LOGI(TAG, "Gallery: %s%s", names[page],
-                 page == PAGE_LINES ? (s_lines_vertical ? " (vertical)" : " (horizontal)") : "");
+static int page = PAGE_PHOTO;
 
-        bool redraw = false;
-        while (!redraw) {
-            while (poll_gesture(&x, &y, NULL, NULL) != TOUCH_DOWN) {
-                wait_input(page == PAGE_HOME ? HOME_IDLE_WAKE_MS : IDLE_WAKE_MS, false);
-                // The Home page follows pushed states, the HA connection (both bump the
-                // generation) and the Wi-Fi state without a touch.
-                if (page == PAGE_HOME) {
-                    const uint32_t gen = ha_generation();
-                    const bool wifi = wifi_is_connected();
-                    if (gen != home_gen || wifi != home_wifi) {
-                        home_gen = gen;
-                        home_wifi = wifi;
-                        if (update_home(false) && !flush_display()) return false;
-                    }
-                }
-            }
-            const int start_x = x, start_y = y;
-            if (page == PAGE_WIDGETS || page == PAGE_THEMES) {
-                static const box_t boxes[] = { BTN_DRAW, BTN_OK, BTN_CANCEL };
-                static const int styles[] = { BTN_PRIMARY, BTN_SECONDARY, BTN_NEUTRAL };
-                const char *const widget_labels[] = { "Draw", "OK", "Cancel" };
-                const char *const theme_labels[] = { "Start", "Edit", "Cancel" };
-                int hit = -1;
-                for (int i = 0; i < 3; i++) if (in_box(boxes[i], x, y)) hit = i;
-                if (hit >= 0) {
-                    const char *label = (page == PAGE_WIDGETS ? widget_labels : theme_labels)[hit];
-                    int released = track_press(boxes[hit], label, styles[hit], x, y);
-                    if (released < 0) return false;
-                    if (released) {
-                        ESP_LOGI(TAG, "Button: %s", label);
-                        if (page == PAGE_WIDGETS && hit == 0) return true;   // Draw opens the canvas
-                    }
-                    continue;
-                }
-            }
-            if (page == PAGE_POWER && in_box(BTN_SCREEN_OFF, x, y)) {
-                const int released = track_press(BTN_SCREEN_OFF, "Screen off", BTN_PRIMARY, x, y);
-                if (released < 0) return false;
-                if (released) screen_off();
-                continue;
-            }
-            if ((page == PAGE_WIDGETS || page == PAGE_THEMES) && y >= SLIDER_Y - 16 && y <= SLIDER_Y + 16) {
-                if (!slider_drag(x)) return false;
-                continue;
-            }
-            int dx = 0, dy = 0, max_motion = 0;
-            touch_state_t touch;
-            do {
-                dx = x - start_x;
-                dy = y - start_y;
-                int motion = abs(dx) + abs(dy);
-                if (motion > max_motion) max_motion = motion;
-                delay_ms(POLL_MS);
-            } while ((touch = poll_gesture(&x, &y, NULL, NULL)) == TOUCH_DOWN);
-            if (touch == TOUCH_ERROR) continue;
-
-            if (max_motion <= (page == PAGE_HOME ? HOME_TAP_SLOP_PX : TAP_SLOP_PX)) {
-                if (page == PAGE_POWER) {
-                    if (in_box(AUTO_POWER_ROW, start_x, start_y) && in_box(AUTO_POWER_ROW, x, y)) {
-                        const esp_err_t perr = app_power_configure(!power_auto(), -1);
-                        if (perr != ESP_OK) ESP_LOGW(TAG, "Auto power saving: %s", esp_err_to_name(perr));
-                        draw_auto_power_option();
-                        if (!flush_display()) return false;
-                    }
-#if CONFIG_PM_ENABLE
-                    if (in_box(CPU_SLEEP_ROW, start_x, start_y) && in_box(CPU_SLEEP_ROW, x, y)) {
-                        s_slow_cpu_on_screen_off = !s_slow_cpu_on_screen_off;
-                        draw_cpu_sleep_option();
-                        if (!flush_display()) return false;
-                    }
-#endif
-                } else if (page == PAGE_WIDGETS) {
-                    // Widget buttons are handled on touch-down above.
-                } else if (page == PAGE_GAMMA) {
-                    esp_err_t gerr = lcd_set_gamma((lcd_get_gamma() + 1) % lcd_gamma_count());
-                    ESP_LOGI(TAG, "Gamma: %s (%s)", lcd_gamma_name(lcd_get_gamma()), esp_err_to_name(gerr));
-                    redraw = true;
-                } else if (page == PAGE_PIXELS) {
-                    // A tap does nothing here, so the test pattern stays up.
-                } else if (page == PAGE_LINES) {
-                    s_lines_vertical = !s_lines_vertical;
-                    redraw = true;
-                } else if (page == PAGE_SUBPIXEL) {
-                    s_subpixel_mode = (s_subpixel_mode + 1) % SUBPIXEL_MODE_COUNT;
-                    redraw = true;
-                } else if (page == PAGE_FONTS) {
-                    s_pair = (s_pair + 1) % PAIR_COUNT;
-                    redraw = true;
-                } else if (page == PAGE_HOME) {
-                    const int i = home_row_at(start_y);
-                    ha_entity_t e;
-                    if (i < 0 || !ha_entity_get(i, &e)) continue;
-                    if (e.controls && start_x < LP_PILL_X - 16) {
-                        if (!light_page(i)) return false;
-                        redraw = true;   // back to Home
-                    } else if (ha_type_switchable(e.type)) {
-                        esp_err_t herr = ha_toggle(i);   // returns at once; the row shows the expected state
-                        if (herr != ESP_OK) ESP_LOGW(TAG, "Toggle %s: %s", e.id, esp_err_to_name(herr));
-                        if (update_home(false) && !flush_display()) return false;
-                    }
-                } else if (page == PAGE_THEMES) {
-                    bool ok = true;
-                    if (start_y < 26) {
-                        redraw = true;   // the title redraws the page in the same theme
-                    } else if (in_box((box_t){ TOGGLE.x - 40, TOGGLE.y - 10, TOGGLE.w + 50, TOGGLE.h + 20 }, start_x, start_y)) {
-                        s_toggle = !s_toggle;
-                        draw_toggle(TOGGLE, s_toggle);
-                        ok = flush_display();
-                    } else {
-                        s_theme = (s_theme + 1) % THEME_COUNT;
-                        ESP_LOGI(TAG, "Theme: %s", T->name);
-                        redraw = true;
-                    }
-                    if (!ok) return false;
-                } else {
-                    return true;
-                }
-                continue;
-            }
-            if (page == PAGE_SUBPIXEL && abs(dy) >= SWIPE_MIN_PX && abs(dy) >= 2 * abs(dx)) {
-                // Up: next mode, down: previous (left/right still change pages).
-                s_subpixel_mode = (s_subpixel_mode + (dy < 0 ? 1 : SUBPIXEL_MODE_COUNT - 1)) % SUBPIXEL_MODE_COUNT;
-                redraw = true;
-            } else if (page == PAGE_HOME && abs(dy) >= SWIPE_MIN_PX && abs(dy) >= 2 * abs(dx)) {
-                const int next = s_home_page + (dy < 0 ? 1 : -1);
-                if (next >= 0 && next * HOME_ROWS < ha_entity_count()) {
-                    s_home_page = next;
-                    redraw = true;
-                }
-            } else if (abs(dx) >= SWIPE_MIN_PX && abs(dx) >= 2 * abs(dy)) {
-                int next = page + (dx < 0 ? 1 : -1);
-                if (next >= 0 && next < PAGE_COUNT) {
-                    page = next;
-                    redraw = true;
-                }
-            }
+static void show_page(void)
+{
+    esp_err_t err = ESP_OK;
+    switch (page) {
+    case PAGE_WIDGETS: show_widgets(); break;
+    case PAGE_FONTS:   show_fonts(); break;
+    case PAGE_SUBPIXEL: show_subpixel(); break;
+    case PAGE_GAMMA:   show_gamma(); break;
+    case PAGE_LINES:   show_lines(); break;
+    case PAGE_PIXELS:  show_pixel_grid(); break;
+    case PAGE_THEMES:  show_themes(); break;
+    case PAGE_HOME:    update_home(true); break;
+    case PAGE_POWER:   show_power(); break;
+    default:
+        err = page == PAGE_PHOTO ? show_photo() : show_gradients();
+        if (err == ESP_OK) {
+            center_text(lcd_height() - 11,
+                        page == PAGE_PHOTO ? "Cosmic Cliffs | Swipe left | Tap to draw"
+                                           : "RGB rings | Swipe left/right | Tap to draw",
+                        1, LCD_WHITE, LCD_BLACK);
+        } else {
+            ESP_LOGW(TAG, "Could not show gallery page: %s", esp_err_to_name(err));
+            lcd_fill(LCD_BLACK);
+            center_text(110, "Tap to draw | Swipe for more", 2, LCD_WHITE, LCD_BLACK);
         }
     }
+    ESP_LOGI(TAG, "Gallery: %s%s", names[page],
+             page == PAGE_LINES ? (s_lines_vertical ? " (vertical)" : " (horizontal)") : "");
+
+}
+
+static void touch_screen_ready(void);
+
+static void open_canvas(void)
+{
+    canvas = true;
+    touch_screen_ready();
+}
+
+static void gallery_release(int start_x, int start_y, int x, int y, int max_motion)
+{
+    bool redraw = false;
+    int dx = x - start_x, dy = y - start_y;
+    if (max_motion <= (page == PAGE_HOME ? HOME_TAP_SLOP_PX : TAP_SLOP_PX)) {
+        if (page == PAGE_POWER) {
+            if (in_box(AUTO_POWER_ROW, start_x, start_y) && in_box(AUTO_POWER_ROW, x, y)) {
+                const esp_err_t perr = app_power_configure(!power_auto(), -1);
+                if (perr != ESP_OK) ESP_LOGW(TAG, "Auto power saving: %s", esp_err_to_name(perr));
+                draw_auto_power_option();
+            }
+    #if CONFIG_PM_ENABLE
+            if (in_box(CPU_SLEEP_ROW, start_x, start_y) && in_box(CPU_SLEEP_ROW, x, y)) {
+                s_slow_cpu_on_screen_off = !s_slow_cpu_on_screen_off;
+                draw_cpu_sleep_option();
+            }
+    #endif
+        } else if (page == PAGE_WIDGETS) {
+            // Widget buttons are handled on touch-down above.
+        } else if (page == PAGE_GAMMA) {
+            esp_err_t gerr = lcd_set_gamma((lcd_get_gamma() + 1) % lcd_gamma_count());
+            ESP_LOGI(TAG, "Gamma: %s (%s)", lcd_gamma_name(lcd_get_gamma()), esp_err_to_name(gerr));
+            redraw = true;
+        } else if (page == PAGE_PIXELS) {
+            // A tap does nothing here, so the test pattern stays up.
+        } else if (page == PAGE_LINES) {
+            s_lines_vertical = !s_lines_vertical;
+            redraw = true;
+        } else if (page == PAGE_SUBPIXEL) {
+            s_subpixel_mode = (s_subpixel_mode + 1) % SUBPIXEL_MODE_COUNT;
+            redraw = true;
+        } else if (page == PAGE_FONTS) {
+            s_pair = (s_pair + 1) % PAIR_COUNT;
+            redraw = true;
+        } else if (page == PAGE_HOME) {
+            const int i = home_row_at(start_y);
+            ha_entity_t e;
+            if (i < 0 || !ha_entity_get(i, &e)) return;
+            if (e.controls && start_x < LP_PILL_X - 16) {
+                light_page(i);
+            } else if (ha_type_switchable(e.type)) {
+                esp_err_t herr = ha_toggle(i);   // returns at once; the row shows the expected state
+                if (herr != ESP_OK) ESP_LOGW(TAG, "Toggle %s: %s", e.id, esp_err_to_name(herr));
+                update_home(false);
+            }
+        } else if (page == PAGE_THEMES) {
+            if (start_y < 26) {
+                redraw = true;   // the title redraws the page in the same theme
+            } else if (in_box((box_t){ TOGGLE.x - 40, TOGGLE.y - 10, TOGGLE.w + 50, TOGGLE.h + 20 }, start_x, start_y)) {
+                s_toggle = !s_toggle;
+                draw_toggle(TOGGLE, s_toggle);
+            } else {
+                s_theme = (s_theme + 1) % THEME_COUNT;
+                ESP_LOGI(TAG, "Theme: %s", T->name);
+                redraw = true;
+            }
+        } else {
+            open_canvas();
+        }
+    } else if (page == PAGE_SUBPIXEL && abs(dy) >= SWIPE_MIN_PX && abs(dy) >= 2 * abs(dx)) {
+        // Up: next mode, down: previous (left/right still change pages).
+        s_subpixel_mode = (s_subpixel_mode + (dy < 0 ? 1 : SUBPIXEL_MODE_COUNT - 1)) % SUBPIXEL_MODE_COUNT;
+        redraw = true;
+    } else if (page == PAGE_HOME && abs(dy) >= SWIPE_MIN_PX && abs(dy) >= 2 * abs(dx)) {
+        const int next = s_home_page + (dy < 0 ? 1 : -1);
+        if (next >= 0 && next * HOME_ROWS < ha_entity_count()) {
+            s_home_page = next;
+            redraw = true;
+        }
+    } else if (abs(dx) >= SWIPE_MIN_PX && abs(dx) >= 2 * abs(dy)) {
+        int next = page + (dx < 0 ? 1 : -1);
+        if (next >= 0 && next < PAGE_COUNT) {
+            page = next;
+            redraw = true;
+        }
+    }
+    if (redraw) show_page();
 }
 
 static void touch_screen_ready(void)
@@ -1976,71 +1600,295 @@ static void draw_stroke(int from_x, int from_y, int x, int y, uint16_t color)
     lcd_rect(left, top, width, height, color);
 }
 
-static bool draw_canvas(void)
+// Only the UI task accesses this state. Each handler consumes one input or
+// deadline and returns to the dispatcher before waiting for more work.
+typedef enum {
+    NAVIGATE, BUTTON, OFF_BUTTON, BRIGHTNESS, TAB, PRESET, SWATCH, LIGHT_SLIDER,
+    STROKE, BACK_TO_GALLERY, WAKE
+} action_t;
+
+static struct {
+    contact_t contact;
+    action_t action;
+    box_t draw, hit;
+    const char *label;
+    int style, index, shown;
+    bool inside, moved;
+    lp_slider_t slider;
+    lp_control_t control;
+} gesture;
+static int color, sweep_step, sweep_shown;
+static int64_t sweep_due;
+
+static void paint_press(bool pressed)
 {
-    int x, y, rx, ry;
-    draw_timing_t start = start_timing();
-    touch_screen_ready();
-    if (!flush_display()) return false;
-    log_draw_time("Canvas clear and frame", start, 1);
+    gesture.inside = pressed;
+    if (gesture.action == SWATCH) lp_draw_swatch(gesture.index, pressed);
+    else draw_button(gesture.draw, gesture.label, gesture.style, pressed);
+}
 
-    static const uint16_t palette[] = { LCD_RED, LCD_GREEN, LCD_BLUE, LCD_YELLOW, LCD_CYAN, LCD_MAGENTA, LCD_WHITE };
-    const int ncolors = sizeof(palette) / sizeof(palette[0]);
-    int color = 0;
-    bool down = false;
-    bool first_update = true;
-    int last_x = 0, last_y = 0;
-    char label[32];
+static void press(action_t action, int index, box_t draw, box_t hit, const char *label, int style)
+{
+    gesture.action = action;
+    gesture.index = index;
+    gesture.draw = draw;
+    gesture.hit = hit;
+    gesture.label = label;
+    gesture.style = style;
+    paint_press(true);
+}
 
-    while (true) {
-        if (gpio_get_level(BOOT_BUTTON_GPIO) == 0) {
-            power_activity();
-            ESP_LOGI(TAG, "BOOT pressed: clearing");
-            touch_screen_ready();
-            if (!flush_display()) return false;
-            down = false;
-            board_leds_set(false);
-            while (gpio_get_level(BOOT_BUTTON_GPIO) == 0) {
-                delay_ms(POLL_MS);
+static bool light_slider(lp_slider_t slider, lp_control_t control, int value, int x, int y)
+{
+    if (!lp_near(&slider, x, y)) return false;
+    gesture.action = LIGHT_SLIDER;
+    gesture.slider = slider;
+    gesture.control = control;
+    gesture.shown = value;
+    return true;
+}
+
+static void light_down(int x, int y)
+{
+    if (lp_has(HA_CTL_BRIGHTNESS) && light_slider(lp_bri(), LP_BRIGHTNESS, s_lp.value.bri, x, y)) return;
+    if (!s_lp.tab && lp_has(HA_CTL_COLOR_TEMP) &&
+        light_slider(lp_kel(), LP_KELVIN, s_lp.value.kelvin, x, y)) return;
+    if (s_lp.tab && lp_has(HA_CTL_COLOR) &&
+        (light_slider(lp_hue(), LP_HUE, s_lp.value.hue, x, y) ||
+         light_slider(lp_sat(), LP_SATURATION, s_lp.value.sat, x, y))) return;
+    if (lp_tabs() && y >= LP_TAB_TOP && y < LP_TAB_BOTTOM) {
+        int tab = x >= lcd_width() / 2;
+        press(TAB, tab, tab ? LP_TAB_COLOR : LP_TAB_WHITE, LP_TAB_HIT[tab],
+              tab ? "Color" : "White", tab == s_lp.tab ? BTN_PRIMARY : BTN_NEUTRAL);
+    } else if (!s_lp.tab && lp_has(HA_CTL_COLOR_TEMP)) {
+        for (int k = 0; k < 3; k++) {
+            if (in_box(LP_PRESETS[k], x, y)) {
+                press(PRESET, k, LP_PRESETS[k], LP_PRESETS[k], LP_PRESET_NAMES[k], BTN_NEUTRAL);
+                return;
             }
         }
+    } else if (s_lp.tab && lp_has(HA_CTL_COLOR)) {
+        for (int k = 7; k >= 0; k--) {
+            box_t hit = { lp_swatch_x(k) - 19, LP_SWATCH_Y - LP_SWATCH_R - 6, 39, 2 * LP_SWATCH_R + 13 };
+            if (in_box(hit, x, y)) {
+                press(SWATCH, k, hit, hit, NULL, 0);
+                return;
+            }
+        }
+    }
+}
 
-        const bool now = poll_gesture(&x, &y, &rx, &ry) == TOUCH_DOWN;
-        if (now && !down && x >= lcd_width() - GALLERY_BUTTON_W && y < GALLERY_BUTTON_H) {
-            touch_state_t touch;
-            do {
-                delay_ms(POLL_MS);
-                touch = poll_gesture(&x, &y, NULL, NULL);
-            } while (touch == TOUCH_DOWN);
-            if (touch == TOUCH_UP) return true;
+static void begin_contact(int x, int y)
+{
+    gesture.action = NAVIGATE;
+    if (asleep) {
+        gesture.action = WAKE;
+        power_activity();
+        if (s_slow_cpu_on_screen_off) power_set_cpu_cap(0);
+        esp_err_t err = lcd_sleep(false);
+        asleep = err != ESP_OK;
+        if (asleep) ESP_LOGW(TAG, "Wake failed: %s", esp_err_to_name(err));
+    } else if (canvas) {
+        gesture.action = x >= lcd_width() - GALLERY_BUTTON_W && y < GALLERY_BUTTON_H ?
+                         BACK_TO_GALLERY : STROKE;
+    } else if (light) {
+        light_down(x, y);
+    } else if (page == PAGE_WIDGETS || page == PAGE_THEMES) {
+        static const box_t boxes[] = { BTN_DRAW, BTN_OK, BTN_CANCEL };
+        static const int styles[] = { BTN_PRIMARY, BTN_SECONDARY, BTN_NEUTRAL };
+        static const char *const labels[][3] = { {"Draw", "OK", "Cancel"}, {"Start", "Edit", "Cancel"} };
+        for (int i = 0; i < 3; i++) {
+            if (in_box(boxes[i], x, y)) {
+                press(BUTTON, i, boxes[i], boxes[i], labels[page == PAGE_THEMES][i], styles[i]);
+                return;
+            }
+        }
+        if (abs(y - SLIDER_Y) <= 16) {
+            gesture.action = BRIGHTNESS;
+            gesture.shown = slider_percent();
+            gesture.moved = false;
+        }
+    } else if (page == PAGE_POWER && in_box(BTN_SCREEN_OFF, x, y)) {
+        press(OFF_BUTTON, 0, BTN_SCREEN_OFF, BTN_SCREEN_OFF, "Screen off", BTN_PRIMARY);
+    }
+}
+
+static void activate(void)
+{
+    int i = gesture.index;
+    switch (gesture.action) {
+    case BUTTON:
+        ESP_LOGI(TAG, "Button: %s", gesture.label);
+        if (page == PAGE_WIDGETS && i == 0) open_canvas();
+        break;
+    case OFF_BUTTON: sleep_requested = true; break;
+    case TAB:
+        if (i != s_lp.tab) {
+            s_lp.tab = i;
+            lp_draw_tabs();
+            lp_draw_tab_content();
+            lp_draw_title();
+        }
+        break;
+    case PRESET:
+        lp_edit(LP_KELVIN, lp_clamp(LP_PRESET_K[i], s_lp.e.light.min_kelvin, s_lp.e.light.max_kelvin));
+        break;
+    case SWATCH: lp_edit(LP_HUE, LP_SWATCH_HUES[i]); break;
+    default: break;
+    }
+}
+
+static void navigate(contact_t c)
+{
+    int x = c.first.x, y = c.first.y;
+    int dx = c.last.x - x, dy = c.last.y - y;
+    if (!light) {
+        gallery_release(x, y, c.last.x, c.last.y, c.max_motion);
+    } else if ((dx >= SWIPE_MIN_PX && dx >= 2 * abs(dy)) ||
+               (abs(dx) + abs(dy) <= 20 && y < 26 && x < 160)) {
+        light = false;
+        show_page();
+    } else if (abs(dx) + abs(dy) <= 20 && y < 26 && x >= LP_PILL_X - 16) {
+        esp_err_t err = ha_toggle(s_lp.i);
+        if (err != ESP_OK) ESP_LOGW(TAG, "Toggle: %s", esp_err_to_name(err));
+        ha_entity_get(s_lp.i, &s_lp.e);
+        lp_draw_title();
+    }
+}
+
+static void handle_input(input_t e)
+{
+    static const uint16_t palette[] = { LCD_RED, LCD_GREEN, LCD_BLUE, LCD_YELLOW, LCD_CYAN, LCD_MAGENTA, LCD_WHITE };
+    if (e.kind == CLEAR) {
+        if (!canvas) return;
+        gesture.contact.active = false;
+        board_leds_set(false);
+        touch_screen_ready();
+        return;
+    }
+    input_t prev = gesture.contact.last;
+    if (!contact_update(&gesture.contact, e)) return;
+    if (e.kind == DOWN) {
+        if (sweep_due) {
+            sweep_due = 0;
+            draw_slider(slider_percent(), sweep_shown);
+        }
+        begin_contact(e.x, e.y);
+    }
+    contact_t c = gesture.contact;
+    switch (gesture.action) {
+    case NAVIGATE:
+        if (e.kind == UP) navigate(c);
+        break;
+    case WAKE: break;
+    case BACK_TO_GALLERY:
+        if (e.kind == UP) {
+            canvas = false;
+            show_page();
+        }
+        break;
+    case STROKE:
+        if (!c.active) {
+            board_leds_set(false);
+            break;
+        }
+        if (e.kind == DOWN) {
+            color = (color + 1) % (sizeof(palette) / sizeof(*palette));
+            board_leds_set(true);
+            ESP_LOGI(TAG, "Touch down at screen (%d, %d), raw (%d, %d)", e.x, e.y, e.raw_x, e.raw_y);
+            lcd_rect(e.x - DOT_R, e.y - DOT_R, 2 * DOT_R, 2 * DOT_R, palette[color]);
+        } else draw_stroke(prev.x, prev.y, e.x, e.y, palette[color]);
+        char label[32];
+        snprintf(label, sizeof(label), "x=%3d y=%3d", e.x, e.y);
+        lcd_text(6, 6, label, 2, LCD_WHITE, LCD_BLACK);
+        break;
+    case LIGHT_SLIDER:
+        if (c.active) {
+            int v = lp_value_at(&gesture.slider, e.x);
+            if (v != gesture.shown) {
+                gesture.shown = v;
+                lp_edit(gesture.control, v);
+            }
+        }
+        break;
+    case BRIGHTNESS:
+        if (e.kind == CANCEL) break;
+        if (!gesture.moved && e.us - c.first.us >= LONG_PRESS_MS * 1000) {
+            if (e.kind == UP) {
+                sweep_shown = slider_percent();
+                sweep_step = 0;
+                sweep_due = esp_timer_get_time();
+            }
+            break;
+        }
+        if (abs(c.last.x - c.first.x) > TAP_SLOP_PX) gesture.moved = true;
+        if (gesture.moved || e.kind == UP) {
+            int x = gesture.moved ? c.last.x : c.first.x;
+            int percent = SLIDER_MIN + (x - SLIDER_X) * (100 - SLIDER_MIN) / SLIDER_W;
+            percent = lp_clamp(percent, SLIDER_MIN, 100);
+            if (percent != gesture.shown) slider_set_brightness(percent, &gesture.shown);
+        }
+        break;
+    default: {
+        bool inside = in_box(gesture.hit, c.last.x, c.last.y);
+        if (gesture.inside != (c.active && inside)) paint_press(c.active && inside);
+        if (e.kind == UP && inside) activate();
+        break;
+    }
+    }
+}
+
+static void sweep_tick(void)
+{
+    int pass = sweep_step / 99, i = sweep_step++ % 99;
+    int value = pass % 2 ? 100 - i : SLIDER_MIN + i;
+    if (pass == 6) value = slider_percent();
+    if (value != sweep_shown) draw_slider(value, sweep_shown);
+    sweep_shown = value;
+    sweep_due = pass == 6 ? 0 : esp_timer_get_time() + 10000;
+}
+
+static void event_loop(void)
+{
+    show_page();
+    if (!flush_display()) return;
+    unsigned pending = 0;
+    for (;;) {
+        pending |= ui_changes();
+        input_t e;
+        int64_t now = esp_timer_get_time();
+        bool refresh = !gesture.contact.active && !asleep && !sweep_due;
+        int64_t deadline = light && refresh ? s_lp.hold_until_us : sweep_due;
+        if (ui_next(&e)) {
+            ui_stage("dispatch");
+            ui_input(e.us);
+            handle_input(e);
+        } else if (sweep_due && now >= sweep_due) {
+            ui_stage("sweep");
+            sweep_tick();
+        } else if (refresh && (pending || (deadline && now >= deadline))) {
+            ui_stage("refresh");
+            unsigned flags = pending;
+            pending = 0;
+            if (canvas) continue;
+            if (light) {
+                if (!lp_update()) continue;
+            } else if (page == PAGE_HOME) {
+                if (!update_home(false)) continue;
+            } else if (((flags & UPDATE_WIFI) && (page == PAGE_WIDGETS || page == PAGE_THEMES || page == PAGE_POWER)) ||
+                       ((flags & UPDATE_POWER) && page == PAGE_POWER)) {
+                show_page();
+            } else continue;
+        } else {
+            ui_stage(asleep ? "screen_off" : "waiting");
+            ui_wait(deadline);
             continue;
         }
-        if (now && (!down || x != last_x || y != last_y)) {
-            if (first_update) start = start_timing();
-            if (!down) {
-                color = (color + 1) % ncolors;
-                board_leds_set(true);
-                ESP_LOGI(TAG, "Touch down at screen (%d, %d), raw (%d, %d)", x, y, rx, ry);
-                lcd_rect(x - DOT_R, y - DOT_R, 2 * DOT_R, 2 * DOT_R, palette[color]);
-            } else {
-                draw_stroke(last_x, last_y, x, y, palette[color]);
-            }
-            snprintf(label, sizeof(label), "x=%3d y=%3d", x, y);
-            lcd_text(6, 6, label, 2, LCD_WHITE, LCD_BLACK);
-            if (!flush_display()) return false;
-            if (first_update) {
-                log_draw_time("First touch update", start, 1);
-                first_update = false;
-            }
-            last_x = x;
-            last_y = y;
-        } else if (!now && down) {
-            board_leds_set(false);
-            ESP_LOGI(TAG, "Touch up at screen (%d, %d)", last_x, last_y);
+        if (!flush_display()) return;
+        if (sleep_requested) {
+            sleep_requested = false;
+            screen_off();
         }
-        down = now;
-        if (down) delay_ms(POLL_MS);
-        else wait_input(IDLE_WAKE_MS, true);   // idle: sleep until touch or BOOT
     }
 }
 
@@ -2069,11 +1917,6 @@ static void run_display(void)
     }
 
     bool have_touch = touch_init() == ESP_OK;
-    if (have_touch) {
-        const esp_err_t irq_err = touch_irq_init(ui_event_from_isr, NULL);
-        if (irq_err != ESP_OK) ESP_LOGW(TAG, "Touch interrupt unavailable (%s): idle polls every %d ms",
-                                        esp_err_to_name(irq_err), IDLE_POLL_MS);
-    }
     if (!benchmark("direct")) return;
 #if CONFIG_SPIRAM
     // The framebuffer keeps a copy of the screen for GET /screenshot.bmp.
@@ -2089,16 +1932,6 @@ static void run_display(void)
 #endif
     if (!intro()) return;
 
-    gpio_reset_pin(BOOT_BUTTON_GPIO);
-    gpio_set_direction(BOOT_BUTTON_GPIO, GPIO_MODE_INPUT);
-    gpio_pullup_en(BOOT_BUTTON_GPIO);
-    // BOOT clears the canvas: in idle it is a wakeup source too (low level, like touch INT).
-    if (touch_irq_ready() && gpio_wakeup_enable(BOOT_BUTTON_GPIO, GPIO_INTR_LOW_LEVEL) == ESP_OK &&
-        gpio_isr_handler_add(BOOT_BUTTON_GPIO, boot_isr, NULL) == ESP_OK) {
-        gpio_intr_disable(BOOT_BUTTON_GPIO);
-        s_boot_irq = true;
-    }
-
     if (!have_touch) {
         center_text(200, "touch not found", 2, LCD_RED, LCD_BLACK);
         flush_display();
@@ -2107,8 +1940,11 @@ static void run_display(void)
     }
 
     delay_ms(1500);
-    while (gallery() && draw_canvas()) {}
-    ui_stage("stopped");
+    if (ui_input_start() != ESP_OK) {
+        ESP_LOGE(TAG, "Could not start touch task");
+        return;
+    }
+    event_loop();
 }
 
 static void ui_task(void *arg)
@@ -2127,7 +1963,11 @@ void app_main(void)
     // Before wifi_start: settings_init does the NVS init that Wi-Fi then reuses (it's idempotent).
     const esp_err_t settings_err = settings_init(SETTINGS, SET_COUNT);
     if (settings_err != ESP_OK) ESP_LOGW(TAG, "Settings: %s (using defaults)", esp_err_to_name(settings_err));
-    s_ui_event = xSemaphoreCreateBinary();
+    if (!ui_events_init()) {
+        ESP_LOGE(TAG, "UI semaphore allocation failed");
+        return;
+    }
+    wifi_set_change_callback(wifi_event);
     // Starts INTERACTIVE (CPU at its maximum, no light sleep) until the inactivity timeout.
     const esp_err_t power_err = power_init(settings_get(SET_PM_AUTO), settings_get(SET_IDLE_S), on_power_state, NULL);
     if (power_err != ESP_OK) ESP_LOGW(TAG, "Power management: %s", esp_err_to_name(power_err));

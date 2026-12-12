@@ -19,6 +19,15 @@ static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static timing_t timings[METRICS];
 static const char *stage = "startup";
 static uint32_t beats, errors;
+static unsigned overflows, merged;
+
+void ui_queue_stats(unsigned lost, unsigned moves)
+{
+    portENTER_CRITICAL(&lock);
+    overflows = lost;
+    merged = moves;
+    portEXIT_CRITICAL(&lock);
+}
 static int64_t last_beat, last_sample, input;
 static int transfer_error;
 
@@ -64,7 +73,11 @@ void ui_sample(int64_t timestamp, bool down, bool error)
         errors++;
         portEXIT_CRITICAL(&lock);
     }
-    input = error ? 0 : timestamp;
+}
+
+void ui_input(int64_t timestamp)
+{
+    input = timestamp;
 }
 
 void ui_presented(void)
@@ -81,12 +94,13 @@ int ui_json(char *dst, size_t capacity)
     uint32_t count = beats, reads = errors;
     const char *current = stage;
     int64_t last = last_beat;
+    unsigned lost = overflows, moves = merged;
     int failure = transfer_error;
     portEXIT_CRITICAL(&lock);
     int n = snprintf(dst, capacity, ",\"ui\":{\"heartbeat\":%" PRIu32
                      ",\"age_ms\":%" PRId64 ",\"stage\":\"%s\",\"touch_errors\":%" PRIu32
-                     ",\"lcd_error\":%d,\"bin_upper_us\":[1000,5000,10000,25000,50000,100000,null]",
-                     count, (esp_timer_get_time() - last) / 1000, current, reads, failure);
+                     ",\"overflows\":%u,\"merged\":%u,\"lcd_error\":%d,\"bin_upper_us\":[1000,5000,10000,25000,50000,100000,null]",
+                     count, (esp_timer_get_time() - last) / 1000, current, reads, lost, moves, failure);
     for (int i = 0; i < METRICS; i++) {
         if (!names[i]) continue;
         if (n < 0 || n >= capacity) return -1;
