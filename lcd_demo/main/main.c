@@ -7,6 +7,8 @@
 #include "freertos/task.h"
 #include "ui_input.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+#include <stdatomic.h>
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "jpeg_decoder.h"
@@ -250,12 +252,10 @@ static bool intro(void)
     return flush_display();
 }
 
-static esp_err_t show_photo(void)
+static esp_err_t decode_photo(uint16_t *pixels)
 {
     const int width = lcd_width(), height = lcd_height();
     const size_t frame_bytes = (size_t)width * height * sizeof(uint16_t);
-    uint16_t *pixels = malloc(frame_bytes);
-    if (!pixels) return ESP_ERR_NO_MEM;
 
     esp_jpeg_image_cfg_t image = {
         .indata = (uint8_t *)cosmic_cliffs_start,
@@ -268,24 +268,14 @@ static esp_err_t show_photo(void)
     };
     esp_jpeg_image_output_t output;
     esp_err_t err = esp_jpeg_decode(&image, &output);
-    if (err == ESP_OK) {
-        if (output.width != width || output.height != height || output.output_len != frame_bytes) {
-            err = ESP_ERR_INVALID_SIZE;
-        } else {
-            err = lcd_draw_rgb565_frame(pixels, frame_bytes);
-        }
-    }
-    free(pixels);
-    return err;
+    if (err != ESP_OK) return err;
+    return output.width == width && output.height == height && output.output_len == frame_bytes ?
+           ESP_OK : ESP_ERR_INVALID_SIZE;
 }
 
-static esp_err_t show_gradients(void)
+static esp_err_t make_rings(uint16_t *pixels)
 {
     const int width = lcd_width(), height = lcd_height();
-    const size_t frame_bytes = (size_t)width * height * sizeof(uint16_t);
-    uint16_t *pixels = malloc(frame_bytes);
-    if (!pixels) return ESP_ERR_NO_MEM;
-
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
             int dx = x - width / 2, dy = y - height / 2;
@@ -297,11 +287,48 @@ static esp_err_t show_gradients(void)
             pixels[y * width + x] = __builtin_bswap16(color);
         }
     }
-    esp_err_t err = lcd_draw_rgb565_frame(pixels, frame_bytes);
+    return ESP_OK;
+}
+
+// Repeated JPEG decode and ring generation dominated page transitions at
+// 80 MHz. Prepare immutable panel-order pixels during the startup title.
+static uint16_t *gallery_pixels[2];
+
+static esp_err_t prepare_image(int index, uint16_t *pixels)
+{
+    return index ? make_rings(pixels) : decode_photo(pixels);
+}
+
+static size_t image_bytes(void)
+{
+    return (size_t)lcd_width() * lcd_height() * sizeof(uint16_t);
+}
+
+static void prepare_gallery(void)
+{
+    int64_t deadline = esp_timer_get_time() + 1500000;
+#if CONFIG_SPIRAM
+    for (int i = 0; i < 2; i++) {
+        uint16_t *pixels = heap_caps_malloc(image_bytes(), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!pixels) break;
+        if (prepare_image(i, pixels) == ESP_OK) gallery_pixels[i] = pixels;
+        else free(pixels);
+    }
+#endif
+    int64_t remaining = deadline - esp_timer_get_time();
+    if (remaining >= 1000) delay_ms(remaining / 1000);
+}
+
+static esp_err_t show_image(int index)
+{
+    if (gallery_pixels[index]) return lcd_draw_rgb565_frame(gallery_pixels[index], image_bytes());
+    uint16_t *pixels = malloc(image_bytes());
+    if (!pixels) return ESP_ERR_NO_MEM;
+    esp_err_t err = prepare_image(index, pixels);
+    if (err == ESP_OK) err = lcd_draw_rgb565_frame(pixels, image_bytes());
     free(pixels);
     return err;
 }
-
 
 // ---- Themes: color sets shared by the Widgets, Fonts and Themes pages ----
 
@@ -1355,7 +1382,7 @@ static bool s_slow_cpu_on_screen_off = true;
 
 // Called from the power component on every state change (its lock held; keep it short).
 // Idle needs modem power save: with WIFI_PS_NONE the radio keeps the chip out of light sleep.
-static bool s_wifi_started;
+static atomic_bool s_wifi_started;
 static void on_power_state(power_state_t state, void *arg)
 {
     if (!s_wifi_started) return;   // wifi_start sets WIFI_PS_NONE (CONFIG_WIFI_POWER_SAVE=n)
@@ -1468,7 +1495,7 @@ static void show_page(void)
     case PAGE_HOME:    update_home(true); break;
     case PAGE_POWER:   show_power(); break;
     default:
-        err = page == PAGE_PHOTO ? show_photo() : show_gradients();
+        err = show_image(page == PAGE_RINGS);
         if (err == ESP_OK) {
             center_text(lcd_height() - 11,
                         page == PAGE_PHOTO ? "Cosmic Cliffs | Swipe left | Tap to draw"
@@ -1963,7 +1990,7 @@ static void run_display(void)
         return;
     }
 
-    delay_ms(1500);
+    prepare_gallery();
     if (ui_input_start() != ESP_OK) {
         ESP_LOGE(TAG, "Could not start touch task");
         return;
