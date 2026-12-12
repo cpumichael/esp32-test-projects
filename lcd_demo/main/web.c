@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
@@ -10,6 +11,10 @@
 #include "lcd.h"
 #include "sysstats.h"
 #include "web.h"
+#include "ui_stats.h"
+#include "power.h"
+#include "touch.h"
+#include "homeassistant.h"
 
 static const char *TAG = "web";
 
@@ -164,7 +169,7 @@ static esp_err_t stats_get(httpd_req_t *req)
     }
     sysstats_get(snap);
     const size_t len = sysstats_format_json(snap, NULL, 0);
-    char *json = malloc(len + 1);
+    char *json = malloc(len + UI_JSON_SIZE);
     if (!json) {
         free(snap);
         httpd_resp_set_status(req, "503 Service Unavailable");
@@ -172,11 +177,83 @@ static esp_err_t stats_get(httpd_req_t *req)
     }
     sysstats_format_json(snap, json, len + 1);
     free(snap);
+    int extra = ui_json(json + len - 1, UI_JSON_SIZE);
+    if (extra < 0) {
+        free(json);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "UI statistics overflow");
+    }
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    const esp_err_t err = httpd_resp_send(req, json, len);
+    const esp_err_t err = httpd_resp_send(req, json, len - 1 + extra);
     free(json);
     return err;
+}
+
+// Power diagnostics, read on demand (nothing polls or logs periodically). Adds the touch
+// interrupt count and INT level, which show whether the INT wakeup path works.
+static esp_err_t power_get(httpd_req_t *req)
+{
+    char json[768];
+    int len = power_info_json(json, sizeof(json) - 96);
+    if (len < 0 || len >= (int)sizeof(json) - 96) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "Power info too long\n");
+    }
+    len--;   // reopen the object to append the touch fields
+    len += snprintf(json + len, sizeof(json) - len,
+                    ",\"touch_irq_ready\":%s,\"touch_irqs\":%u,\"touch_int_low\":%s,"
+                    "\"ha_connected\":%s,\"ha_generation\":%" PRIu32 "}",
+                    touch_irq_ready() ? "true" : "false", touch_irq_count(), touch_int_active() ? "true" : "false",
+                    ha_connected() ? "true" : "false", ha_generation());
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, json, len);
+}
+
+// esp_pm_dump_locks: every PM lock and (CONFIG_PM_PROFILING) time per CPU mode and sleep counts.
+static esp_err_t power_locks_get(httpd_req_t *req)
+{
+    char *text = NULL;
+    size_t size = 0;
+    FILE *f = open_memstream(&text, &size);
+    if (!f) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "No memory\n");
+    }
+    const esp_err_t dump_err = power_dump_locks(f);
+    fclose(f);
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err;
+    if (dump_err != ESP_OK) {
+        err = httpd_resp_sendstr(req, "Power management is not enabled\n");
+    } else {
+        err = httpd_resp_send(req, text, size);
+    }
+    free(text);
+    return err;
+}
+
+// POST /api/power?auto=0|1&timeout=<seconds>: change and save the settings (for A/B power
+// measurements without touching the screen, which would make the board interactive).
+static esp_err_t power_post(httpd_req_t *req)
+{
+    char query[64], value[12];
+    int auto_on = -1, timeout_s = -1;
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        if (httpd_query_key_value(query, "auto", value, sizeof(value)) == ESP_OK) auto_on = atoi(value) != 0;
+        if (httpd_query_key_value(query, "timeout", value, sizeof(value)) == ESP_OK) timeout_s = atoi(value);
+    }
+    if (auto_on < 0 && timeout_s < 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "Use ?auto=0|1 and/or ?timeout=<5..3600 s>\n");
+    }
+    const esp_err_t err = app_power_configure(auto_on, timeout_s);
+    if (err != ESP_OK) {
+        httpd_resp_set_status(req, err == ESP_ERR_INVALID_ARG ? "400 Bad Request" : "500 Internal Server Error");
+        return httpd_resp_sendstr(req, esp_err_to_name(err));
+    }
+    return power_get(req);
 }
 
 void web_start(void)
@@ -193,9 +270,12 @@ void web_start(void)
         { .uri = "/", .method = HTTP_GET, .handler = index_get },
         { .uri = "/screenshot.bmp", .method = HTTP_GET, .handler = screenshot_get },
         { .uri = "/api/stats", .method = HTTP_GET, .handler = stats_get },
+        { .uri = "/api/power", .method = HTTP_GET, .handler = power_get },
+        { .uri = "/api/power", .method = HTTP_POST, .handler = power_post },
+        { .uri = "/api/power/locks", .method = HTTP_GET, .handler = power_locks_get },
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         httpd_register_uri_handler(server, &routes[i]);
     }
-    ESP_LOGI(TAG, "HTTP server on port %d: /, /screenshot.bmp and /api/stats", cfg.server_port);
+    ESP_LOGI(TAG, "HTTP server on port %d: /, /screenshot.bmp, /api/stats and /api/power", cfg.server_port);
 }

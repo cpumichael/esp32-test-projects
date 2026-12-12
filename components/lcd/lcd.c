@@ -4,8 +4,16 @@
 #include "lcd.h"
 #include "board.h"
 #include "esp_log.h"
+#include "soc/soc_caps.h"
 
 static const char *TAG = "lcd";
+
+static void (*observe)(lcd_metric_t, int64_t);
+
+void lcd_set_observer(void (*observer)(lcd_metric_t, int64_t))
+{
+    observe = observer;
+}
 
 #if CONFIG_BOARD_LCD_ILI9341
 
@@ -94,6 +102,7 @@ static bool fail(esp_err_t err)
 {
     // Stop drawing for good so a late DMA completion cannot race reuse of a buffer.
     s_draw_error = err;
+    if (observe) observe(LCD_TRANSFER_ERROR, err);
     ESP_LOGE(TAG, "LCD transfer failed: %s", esp_err_to_name(err));
     return false;
 }
@@ -102,9 +111,12 @@ static bool fail(esp_err_t err)
 static bool wait_seq(uint32_t seq)
 {
     while ((int32_t)(s_completed - seq) < 0) {
+        int64_t start = esp_timer_get_time();
         if (xSemaphoreTake(s_done, pdMS_TO_TICKS(DRAW_TIMEOUT_MS)) != pdTRUE) {
+            if (observe) observe(LCD_DMA_WAIT, esp_timer_get_time() - start);
             return fail(ESP_ERR_TIMEOUT);
         }
+        if (observe) observe(LCD_DMA_WAIT, esp_timer_get_time() - start);
         s_completed++;
     }
     return true;
@@ -211,16 +223,22 @@ static int region_pixels(lcd_region_t region)
     return (region.right - region.left) * (region.bottom - region.top);
 }
 
+static int64_t acquired;
+
 static void frame_lock(void)
 {
     if (s_frame_lock && xSemaphoreGetMutexHolder(s_frame_lock) != xTaskGetCurrentTaskHandle()) {
+        int64_t start = esp_timer_get_time();
         xSemaphoreTake(s_frame_lock, portMAX_DELAY);
+        acquired = esp_timer_get_time();
+        if (observe) observe(LCD_FRAME_WAIT, acquired - start);
     }
 }
 
 static void frame_unlock(void)
 {
     if (s_frame_lock && xSemaphoreGetMutexHolder(s_frame_lock) == xTaskGetCurrentTaskHandle()) {
+        if (observe) observe(LCD_FRAME_HOLD, esp_timer_get_time() - acquired);
         xSemaphoreGive(s_frame_lock);
     }
 }
@@ -253,6 +271,7 @@ esp_err_t lcd_flush(void)
 {
     if (!s_ready) return ESP_ERR_INVALID_STATE;
     frame_lock();
+    if (observe && s_frame) observe(LCD_RENDER, esp_timer_get_time() - acquired);
     if (s_draw_error == ESP_OK && present_dirty() && wait_seq(s_queued) && s_frame) {
         s_frame_presented = true;
     }
@@ -271,6 +290,7 @@ static esp_err_t snapshot(uint16_t *dst, int timeout_ms, bool bottom_up)
     const int64_t t0 = esp_timer_get_time();
     if (xSemaphoreTake(s_frame_lock, pdMS_TO_TICKS(timeout_ms < 0 ? 0 : timeout_ms)) != pdTRUE) {
         s_snap_wait_us = esp_timer_get_time() - t0;
+        if (observe) observe(LCD_SNAPSHOT_WAIT, s_snap_wait_us);
         return ESP_ERR_TIMEOUT;
     }
     const int64_t t1 = esp_timer_get_time();
@@ -288,6 +308,10 @@ static esp_err_t snapshot(uint16_t *dst, int timeout_ms, bool bottom_up)
     xSemaphoreGive(s_frame_lock);
     s_snap_wait_us = t1 - t0;
     s_snap_copy_us = esp_timer_get_time() - t1;
+    if (observe) {
+        observe(LCD_SNAPSHOT_WAIT, s_snap_wait_us);
+        observe(LCD_SNAPSHOT_COPY, s_snap_copy_us);
+    }
     return err;
 }
 
@@ -408,6 +432,12 @@ static esp_err_t bl_init(void)
         .channel = BL_CHANNEL,
         .timer_sel = BL_TIMER,
         .duty = 0,
+#if SOC_LIGHT_SLEEP_SUPPORTED
+        // Keep the PWM running through automatic light sleep (the driver keeps its clock
+        // source, the crystal here, powered while asleep), so the backlight neither goes dark
+        // nor freezes at full on. Without this, LEDC output stops in light sleep.
+        .sleep_mode = LEDC_SLEEP_MODE_KEEP_ALIVE,
+#endif
 #if !CONFIG_BOARD_LCD_BL_ACTIVE_HIGH
         .flags.output_invert = 1,
 #endif
@@ -552,6 +582,13 @@ esp_err_t lcd_init(void)
     };
     err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &io_cfg, &s_io);
     if (err != ESP_OK) goto failed;
+    // Light sleep isolates pins by default: keep CS high and the bus lines driven so the
+    // panel sees no glitches (it keeps its image while the chip sleeps).
+    board_gpio_keep_in_sleep(BOARD_LCD_CS_GPIO);
+    board_gpio_keep_in_sleep(BOARD_LCD_DC_GPIO);
+    board_gpio_keep_in_sleep(BOARD_LCD_SCLK_GPIO);
+    board_gpio_keep_in_sleep(BOARD_LCD_MOSI_GPIO);
+    board_gpio_keep_in_sleep(BOARD_LCD_RST_GPIO);
 
     const esp_lcd_panel_dev_config_t panel_cfg = {
         .reset_gpio_num = BOARD_LCD_RST_GPIO,

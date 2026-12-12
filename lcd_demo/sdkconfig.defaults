@@ -1,14 +1,22 @@
 # App-specific config overrides. Board settings (target, flash, pins) live in boards/<board>/board.defaults.
 CONFIG_WIFI_HOSTNAME="lcd-demo"
 CONFIG_MDNS_ENABLE_CONSOLE_CLI=n
-# Answer requests right away (modem sleep makes the board miss ARP/mDNS broadcasts).
+# Wi-Fi starts without power save (interactive: answer requests right away). The power
+# component's idle state switches to WIFI_PS_MIN_MODEM, which automatic light sleep needs.
 CONFIG_WIFI_POWER_SAVE=n
 # Screenshot throughput: the 5760 B default (4 segments) stalls send() on every 10 KB chunk while
 # waiting for ACKs (~500 KB/s at ~16 ms RTT). 32 KB measured 1.0-1.5 MB/s. lwIP allocates it from
 # internal RAM only while unacknowledged data is queued.
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
-# Dynamic frequency scaling: full speed while the screen is on, 80 MHz while it is off.
+# Power management (components/power): interactive = max CPU, no light sleep; idle after the
+# inactivity timeout = 80-240 MHz DFS and automatic light sleep through tickless idle.
 CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+# Diagnostics for GET /api/power: sleep counts and time (callbacks in the tickless idle hook)
+# and, for /api/power/locks, time held per lock and per CPU mode (cheap bookkeeping at each
+# mode switch, no polling).
+CONFIG_PM_LIGHT_SLEEP_CALLBACKS=y
+CONFIG_PM_PROFILING=y
 # /api/stats (components/sysstats): per-task run time on the 1 MHz esp_timer, which doesn't change
 # with dynamic frequency scaling (the CPU-clock source would). 32-bit counters wrap every ~71.6 min;
 # sysstats takes deltas modulo 2^32. The core-ID option makes uxTaskGetSystemState report affinity.

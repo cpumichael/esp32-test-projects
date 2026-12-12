@@ -5,20 +5,22 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
-#include "esp_pm.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "jpeg_decoder.h"
 #include "board.h"
 #include "lcd.h"
+#include "power.h"
 #include "font_subpixel.h"
 #include "touch.h"
 #include "homeassistant.h"
 #include "settings.h"
 #include "sysstats.h"
 #include "web.h"
+#include "ui_stats.h"
 #include "wifi.h"
 
 static const char *TAG = "lcd_demo";
@@ -40,13 +42,68 @@ static void delay_ms(int ms)
 }
 
 // After a read error, ignore further down samples until the controller confirms release.
+// Every finger-down sample is user interaction for the power component.
 static touch_state_t poll_gesture(int *x, int *y, int *raw_x, int *raw_y)
 {
     static bool cancelled;
+    ui_stage("touch");
+    int64_t sample = esp_timer_get_time();
     const touch_state_t state = touch_poll(x, y, raw_x, raw_y);
+    ui_sample(sample, state == TOUCH_DOWN, state == TOUCH_ERROR);
+    ui_stage("dispatch");
     if (state == TOUCH_ERROR) cancelled = true;
     if (state == TOUCH_UP) cancelled = false;
+    if (state == TOUCH_DOWN) power_activity();
     return cancelled ? TOUCH_ERROR : state;
+}
+
+// ---- Waiting for input without keeping the chip awake ----
+
+#define IDLE_WAKE_MS      30000   // idle: longest block without an event (a safety net)
+#define HOME_IDLE_WAKE_MS 5000    // idle on Home: also notice Wi-Fi changes that HA doesn't report
+#define IDLE_POLL_MS      200     // idle without a touch interrupt: slow polling
+
+// Given by the touch INT and BOOT ISRs and by Home Assistant state changes.
+static SemaphoreHandle_t s_ui_event;
+static bool s_boot_irq;
+
+static void ui_event_from_isr(void *arg)
+{
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(s_ui_event, &woken);
+    if (woken) portYIELD_FROM_ISR();
+}
+
+static void ui_event(void *arg)
+{
+    xSemaphoreGive(s_ui_event);
+}
+
+static void boot_isr(void *arg)
+{
+    gpio_intr_disable(BOOT_BUTTON_GPIO);   // level interrupt: masked until wait_input arms it
+    ui_event_from_isr(arg);
+}
+
+// Pause between input polls. Interactive: POLL_MS, as before. Idle: block until the touch
+// interrupt (and BOOT, if asked), a Home Assistant change or idle_ms, so FreeRTOS can enter
+// automatic light sleep. The caller then polls touch as usual, so the touch that ends the
+// wait is processed normally rather than swallowed as a wakeup.
+static void wait_input(int idle_ms, bool boot_button)
+{
+    if (!power_is_idle() || !s_ui_event) {
+        delay_ms(POLL_MS);
+        return;
+    }
+    if (!touch_irq_ready()) {
+        delay_ms(IDLE_POLL_MS);
+        return;
+    }
+    touch_irq_arm();   // fires at once if the finger is already down
+    if (boot_button && s_boot_irq) gpio_intr_enable(BOOT_BUTTON_GPIO);
+    ui_stage("idle_wait");
+    xSemaphoreTake(s_ui_event, pdMS_TO_TICKS(idle_ms));
+    if (boot_button && s_boot_irq) gpio_intr_disable(BOOT_BUTTON_GPIO);
 }
 
 static void center_text(int y, const char *s, int scale, uint16_t fg, uint16_t bg)
@@ -68,8 +125,14 @@ static draw_timing_t start_timing(void)
 
 static bool flush_display(void)
 {
+    ui_stage("present");
     esp_err_t err = lcd_flush();
-    if (err == ESP_OK) return true;
+    if (err == ESP_OK) {
+        ui_presented();
+        ui_stage("dispatch");
+        return true;
+    }
+    ui_stage("display_failed");
     ESP_LOGE(TAG, "Display update failed: %s", esp_err_to_name(err));
     return false;
 }
@@ -337,9 +400,11 @@ static int s_theme;
 
 // Persistent settings (components/settings). Only the user's slider choice is saved: screen
 // sleep and wake go through lcd_sleep/lcd_backlight, which leave the brightness level alone.
-enum { SET_BRIGHTNESS, SET_COUNT };
+enum { SET_BRIGHTNESS, SET_PM_AUTO, SET_IDLE_S, SET_COUNT };
 static const settings_def_t SETTINGS[SET_COUNT] = {
     [SET_BRIGHTNESS] = { "brightness", SLIDER_MIN, 100, LCD_DEFAULT_BRIGHTNESS },
+    [SET_PM_AUTO]    = { "pm_auto", 0, 1, CONFIG_POWER_AUTO_DEFAULT },
+    [SET_IDLE_S]     = { "idle_s", 5, 3600, CONFIG_POWER_IDLE_TIMEOUT_S },
 };
 
 typedef struct { int x, y, w, h; } box_t;
@@ -1460,7 +1525,12 @@ static bool light_page(int i)
     for (;;) {
         int x, y;
         while (poll_gesture(&x, &y, NULL, NULL) != TOUCH_DOWN) {
-            delay_ms(POLL_MS);
+            int wait_ms = IDLE_WAKE_MS;
+            if (s_lp.hold_until_us) {
+                const int64_t left = (s_lp.hold_until_us - esp_timer_get_time()) / 1000 + 1;
+                wait_ms = left < 1 ? 1 : left < wait_ms ? (int)left : wait_ms;
+            }
+            wait_input(wait_ms, false);
             const uint32_t current_gen = ha_generation();
             const bool expired = s_lp.hold_until_us && esp_timer_get_time() >= s_lp.hold_until_us;
             if (current_gen != gen || expired) {
@@ -1572,34 +1642,54 @@ static bool light_page(int i)
 
 // ---- Power page: turn the screen off; a touch anywhere turns it back on ----
 
-#define SCREEN_OFF_POLL_MS 100   // touch polling while the screen is off
+#define SCREEN_OFF_POLL_MS 100   // touch polling while the screen is off (auto power off)
 #define SCREEN_OFF_CPU_MHZ 80     // reduced CPU clock while the screen is off
 
 static bool s_slow_cpu_on_screen_off = true;
 
-// FreeRTOS requests the configured maximum while tasks run, so lower the maximum
-// itself while the screen is off. Wi-Fi and touch polling keep running.
-static void set_screen_cpu_speed(bool screen_on)
+// Called from the power component on every state change (its lock held; keep it short).
+// Idle needs modem power save: with WIFI_PS_NONE the radio keeps the chip out of light sleep.
+static bool s_wifi_started;
+static void on_power_state(power_state_t state, void *arg)
 {
-#if CONFIG_PM_ENABLE
-    const int mhz = screen_on ? CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ : SCREEN_OFF_CPU_MHZ;
-    const esp_pm_config_t pm = {
-        .max_freq_mhz = mhz,
-        .min_freq_mhz = mhz,
-        .light_sleep_enable = false,
-    };
-    const esp_err_t err = esp_pm_configure(&pm);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Could not set CPU to %d MHz: %s", mhz, esp_err_to_name(err));
-    } else {
-        ESP_LOGI(TAG, "CPU %" PRIu32 " MHz", esp_rom_get_cpu_ticks_per_us());
+    if (!s_wifi_started) return;   // wifi_start sets WIFI_PS_NONE (CONFIG_WIFI_POWER_SAVE=n)
+    const esp_err_t err = wifi_set_power_save(state == POWER_IDLE);
+    if (err != ESP_OK) ESP_LOGW(TAG, "Wi-Fi power save: %s", esp_err_to_name(err));
+}
+
+// Change and save the power settings (from the Power page or POST /api/power).
+// auto_on or timeout_s < 0 keeps that setting.
+esp_err_t app_power_configure(int auto_on, int timeout_s)
+{
+    esp_err_t err = ESP_OK;
+    if (timeout_s >= 0) {
+        if (timeout_s < SETTINGS[SET_IDLE_S].min || timeout_s > SETTINGS[SET_IDLE_S].max) return ESP_ERR_INVALID_ARG;
+        power_set_timeout_s(timeout_s);
+        settings_set(SET_IDLE_S, timeout_s);
     }
-#else
-    (void)screen_on;
-#endif
+    if (auto_on >= 0) {
+        err = power_set_auto(auto_on != 0);
+        if (err == ESP_OK) settings_set(SET_PM_AUTO, auto_on != 0);
+    }
+    return err;
 }
 
 static const box_t BTN_SCREEN_OFF = { 60, 112, 200, 48 };
+static const box_t AUTO_POWER_ROW = { 16, 40, 288, 44 };
+
+static void draw_auto_power_option(void)
+{
+    const box_t b = AUTO_POWER_ROW;
+    const bool on = power_auto();
+    lcd_round_box(b.x, b.y, b.w, b.h, BTN_R, 1, T->track, T->surface, T->bg);
+    lcd_text_font(b.x + 12, b.y + 3, "Auto power saving", &font_atkinson16, T->text, T->surface);
+    char line[48];
+    if (on) snprintf(line, sizeof(line), "Idle after %d s: %d-%d MHz, light sleep", power_timeout_s(),
+                     CONFIG_POWER_IDLE_MIN_MHZ, CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+    else snprintf(line, sizeof(line), "Off: %d MHz, no sleep, Wi-Fi always on", CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+    lcd_text_font(b.x + 12, b.y + 25, line, &font_atkinson12, T->dim, T->surface);
+    draw_toggle((box_t){ b.x + b.w - 60, b.y + 9, 48, 26 }, on);
+}
 
 #if CONFIG_PM_ENABLE
 static const box_t CPU_SLEEP_ROW = { 16, 168, 288, 44 };
@@ -1622,11 +1712,10 @@ static void show_power(void)
     char ip[WIFI_IP_STR_SIZE];
     lcd_fill(T->bg);
     status_bar("Power", wifi_label(ip));
-    char line[40];
-    snprintf(line, sizeof(line), "Backlight: %d%%", lcd_get_brightness());
-    lcd_text_font(16, 44, line, &font_atkinson16, T->text, T->bg);
-    lcd_text_font(16, 70, "Wi-Fi and Home Assistant stay", &font_atkinson14, T->dim, T->bg);
-    lcd_text_font(16, 88, "connected while the screen is off.", &font_atkinson14, T->dim, T->bg);
+    draw_auto_power_option();
+    char line[48];
+    snprintf(line, sizeof(line), "Backlight %d%%. Wi-Fi and HA stay connected.", lcd_get_brightness());
+    lcd_text_font(16, 90, line, &font_atkinson12, T->dim, T->bg);
     draw_button(BTN_SCREEN_OFF, "Screen off", BTN_PRIMARY, false);
 #if CONFIG_PM_ENABLE
     draw_cpu_sleep_option();
@@ -1644,13 +1733,18 @@ static void screen_off(void)
         return;
     }
     const bool slow_cpu = s_slow_cpu_on_screen_off;
-    if (slow_cpu) set_screen_cpu_speed(false);
-    ESP_LOGI(TAG, "Screen off CPU at %" PRIu32 " MHz", esp_rom_get_cpu_ticks_per_us());
+    if (slow_cpu) {
+        const esp_err_t cap_err = power_set_cpu_cap(SCREEN_OFF_CPU_MHZ);
+        if (cap_err != ESP_OK) ESP_LOGW(TAG, "Could not cap the CPU: %s", esp_err_to_name(cap_err));
+    }
+    power_idle_now();   // nothing to interact with until the next touch
+    ESP_LOGI(TAG, "Screen off, CPU at most %d MHz", slow_cpu ? SCREEN_OFF_CPU_MHZ : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
     int x, y;
     while (poll_gesture(&x, &y, NULL, NULL) != TOUCH_DOWN) {
-        delay_ms(SCREEN_OFF_POLL_MS);
+        if (power_is_idle()) wait_input(IDLE_WAKE_MS, false);
+        else delay_ms(SCREEN_OFF_POLL_MS);   // auto power saving off: poll as before
     }
-    if (slow_cpu) set_screen_cpu_speed(true);
+    if (slow_cpu) power_set_cpu_cap(0);
     err = lcd_sleep(false);
     if (err != ESP_OK) ESP_LOGW(TAG, "Screen on failed: %s", esp_err_to_name(err));
     else ESP_LOGI(TAG, "Screen on");
@@ -1700,7 +1794,7 @@ static bool gallery(void)
         bool redraw = false;
         while (!redraw) {
             while (poll_gesture(&x, &y, NULL, NULL) != TOUCH_DOWN) {
-                delay_ms(POLL_MS);
+                wait_input(page == PAGE_HOME ? HOME_IDLE_WAKE_MS : IDLE_WAKE_MS, false);
                 // The Home page follows pushed states, the HA connection (both bump the
                 // generation) and the Wi-Fi state without a touch.
                 if (page == PAGE_HOME) {
@@ -1755,6 +1849,12 @@ static bool gallery(void)
 
             if (max_motion <= (page == PAGE_HOME ? HOME_TAP_SLOP_PX : TAP_SLOP_PX)) {
                 if (page == PAGE_POWER) {
+                    if (in_box(AUTO_POWER_ROW, start_x, start_y) && in_box(AUTO_POWER_ROW, x, y)) {
+                        const esp_err_t perr = app_power_configure(!power_auto(), -1);
+                        if (perr != ESP_OK) ESP_LOGW(TAG, "Auto power saving: %s", esp_err_to_name(perr));
+                        draw_auto_power_option();
+                        if (!flush_display()) return false;
+                    }
 #if CONFIG_PM_ENABLE
                     if (in_box(CPU_SLEEP_ROW, start_x, start_y) && in_box(CPU_SLEEP_ROW, x, y)) {
                         s_slow_cpu_on_screen_off = !s_slow_cpu_on_screen_off;
@@ -1894,6 +1994,7 @@ static bool draw_canvas(void)
 
     while (true) {
         if (gpio_get_level(BOOT_BUTTON_GPIO) == 0) {
+            power_activity();
             ESP_LOGI(TAG, "BOOT pressed: clearing");
             touch_screen_ready();
             if (!flush_display()) return false;
@@ -1938,28 +2039,35 @@ static bool draw_canvas(void)
             ESP_LOGI(TAG, "Touch up at screen (%d, %d)", last_x, last_y);
         }
         down = now;
-        delay_ms(POLL_MS);
+        if (down) delay_ms(POLL_MS);
+        else wait_input(IDLE_WAKE_MS, true);   // idle: sleep until touch or BOOT
     }
 }
 
 void app_main(void)
 {
     ESP_LOGI(TAG, "Built-in LCD + touch demo");
+    lcd_set_observer(ui_observe);
     board_log_chip_info();
     board_leds_init();
-    set_screen_cpu_speed(true);
     // Before wifi_start: settings_init does the NVS init that Wi-Fi then reuses (it's idempotent).
     const esp_err_t settings_err = settings_init(SETTINGS, SET_COUNT);
     if (settings_err != ESP_OK) ESP_LOGW(TAG, "Settings: %s (using defaults)", esp_err_to_name(settings_err));
+    s_ui_event = xSemaphoreCreateBinary();
+    // Starts INTERACTIVE (CPU at its maximum, no light sleep) until the inactivity timeout.
+    const esp_err_t power_err = power_init(settings_get(SET_PM_AUTO), settings_get(SET_IDLE_S), on_power_state, NULL);
+    if (power_err != ESP_OK) ESP_LOGW(TAG, "Power management: %s", esp_err_to_name(power_err));
     const esp_err_t stats_err = sysstats_start();
     if (stats_err != ESP_OK) ESP_LOGW(TAG, "System stats: %s", esp_err_to_name(stats_err));
     // Non-blocking: the demo runs the same without Wi-Fi. Screenshots need the framebuffer.
     const esp_err_t wifi_err = wifi_start();
     if (wifi_err == ESP_OK) {
+        s_wifi_started = true;
         web_start();
     } else if (wifi_err != ESP_ERR_NOT_FOUND) {
         ESP_LOGW(TAG, "Running offline: %s", esp_err_to_name(wifi_err));
     }
+    ha_set_change_callback(ui_event, NULL);
     esp_err_t ha_err = ha_init();
     if (ha_err == ESP_OK && wifi_err == ESP_OK) ha_err = ha_start();
     if (ha_err != ESP_OK) ESP_LOGE(TAG, "Home Assistant init: %s", esp_err_to_name(ha_err));
@@ -1987,6 +2095,11 @@ void app_main(void)
     }
 
     bool have_touch = touch_init() == ESP_OK;
+    if (have_touch) {
+        const esp_err_t irq_err = touch_irq_init(ui_event_from_isr, NULL);
+        if (irq_err != ESP_OK) ESP_LOGW(TAG, "Touch interrupt unavailable (%s): idle polls every %d ms",
+                                        esp_err_to_name(irq_err), IDLE_POLL_MS);
+    }
     if (!benchmark("direct")) return;
 #if CONFIG_SPIRAM
     // The framebuffer keeps a copy of the screen for GET /screenshot.bmp.
@@ -2005,6 +2118,12 @@ void app_main(void)
     gpio_reset_pin(BOOT_BUTTON_GPIO);
     gpio_set_direction(BOOT_BUTTON_GPIO, GPIO_MODE_INPUT);
     gpio_pullup_en(BOOT_BUTTON_GPIO);
+    // BOOT clears the canvas: in idle it is a wakeup source too (low level, like touch INT).
+    if (touch_irq_ready() && gpio_wakeup_enable(BOOT_BUTTON_GPIO, GPIO_INTR_LOW_LEVEL) == ESP_OK &&
+        gpio_isr_handler_add(BOOT_BUTTON_GPIO, boot_isr, NULL) == ESP_OK) {
+        gpio_intr_disable(BOOT_BUTTON_GPIO);
+        s_boot_irq = true;
+    }
 
     if (!have_touch) {
         center_text(200, "touch not found", 2, LCD_RED, LCD_BLACK);
@@ -2015,4 +2134,5 @@ void app_main(void)
 
     delay_ms(1500);
     while (gallery() && draw_canvas()) {}
+    ui_stage("stopped");
 }

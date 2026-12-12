@@ -123,3 +123,11 @@ esp_err_t lcd_set_gamma(int curve);
 
 // Number of display windows opened since initialization (for benchmarking).
 uint32_t lcd_window_count(void);
+
+// Optional timing observer. Install before starting the HTTP server or drawing.
+// Invoked in the caller's task, sometimes under the frame lock. Must never block.
+typedef enum {
+    LCD_DMA_WAIT, LCD_FRAME_WAIT, LCD_FRAME_HOLD, LCD_SNAPSHOT_WAIT, LCD_SNAPSHOT_COPY,
+    LCD_RENDER, LCD_TRANSFER_ERROR, LCD_METRIC_COUNT
+} lcd_metric_t;
+void lcd_set_observer(void (*observer)(lcd_metric_t metric, int64_t value));
