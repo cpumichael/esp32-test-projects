@@ -57,7 +57,7 @@ void lcd_rect(int x, int y, int w, int h, uint16_t color);                 // fi
 void lcd_frame(int x, int y, int w, int h, int thick, uint16_t color);     // outline
 
 // Draw one full-screen RGB565 image, high byte first and rows top to bottom.
-// Copies every pixel before returning. Call lcd_flush() to finish presentation.
+// Copies every pixel before returning. Call lcd_end_frame() to finish presentation.
 esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes);
 
 // 5x7 font scaled by `scale`; each character cell is 6*scale x 7*scale, background filled.
@@ -95,12 +95,20 @@ void lcd_round_box(int x, int y, int w, int h, int r, int thick, uint16_t border
 typedef struct { int x, y, w, h, r; uint16_t color; } lcd_shape_t;
 void lcd_round_layers(int x, int y, int w, int h, uint16_t bg, const lcd_shape_t *shapes, int n);
 
-// Start a black RGB565 framebuffer in PSRAM. Call lcd_flush() to present a drawing update.
+// Single drawing task. Bracket each update, including the first black frame,
+// with begin/end. End waits for DMA then publishes changed pixels atomically.
+// Optional changed reports whether this frame drew anything. Abort discards
+// buffered edits. In direct mode abort only drains already issued transfers.
+esp_err_t lcd_begin_frame(void);
+esp_err_t lcd_end_frame(bool *changed);
+void lcd_abort_frame(void);
+
+// Allocate working and published RGB565 frames in PSRAM.
 // A failed allocation leaves direct drawing active.
 esp_err_t lcd_enable_framebuffer(void);
 
 // Copy the current screen (RGB565, normal byte order, 320x240) into dst. Waits up to
-// timeout_ms for the drawing task to finish its current update (its next lcd_flush()),
+// timeout_ms for publication or another snapshot copy, never for rendering or DMA,
 // so a half-drawn widget is never captured. Safe to call from another task. Needs the
 // framebuffer and a successful first flush. Returns ESP_ERR_INVALID_STATE before then,
 // ESP_ERR_TIMEOUT if the wait expires, or the latched display error if presentation failed.
@@ -111,7 +119,7 @@ esp_err_t lcd_snapshot_bottom_up(uint16_t *dst, int timeout_ms);
 // copy with byte swap. Both 0 if it returned before taking the lock.
 void lcd_snapshot_timing(int64_t *wait_us, int64_t *copy_us);
 
-// Present changed framebuffer regions, wait for DMA, and return any latched transfer error.
+// Drain queued DMA without publishing an open frame. Returns latched errors.
 esp_err_t lcd_flush(void);
 
 // Panel gamma curves: 0 Espressif (loaded at init), 1 Freenove, 2 Adafruit.

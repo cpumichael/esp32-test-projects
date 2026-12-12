@@ -67,13 +67,17 @@ static uint32_t s_queued;               // color transfers queued
 static uint32_t s_completed;            // completions consumed from s_done
 static bool s_first;                    // next transfer starts the window (sends RAMWR)
 static SemaphoreHandle_t s_done;        // counting: given once per completed color transfer
-static esp_err_t s_draw_error;
+static _Atomic esp_err_t s_draw_error;
 static uint32_t s_window_count;
 static uint16_t *s_frame;
 static atomic_bool s_frame_available;
 static bool s_frame_presented;     // guarded by s_frame_lock
-// Held by the drawing task from its first framebuffer write until lcd_flush(), so
-// lcd_snapshot() only ever copies complete updates.
+// Only the display task writes s_frame and the dirty list. Snapshot readers
+// see the last completed publication, even during rendering and DMA.
+static uint16_t *s_published;
+static bool s_open;
+static int64_t s_render_start;
+static uint32_t s_initial_windows;
 static SemaphoreHandle_t s_frame_lock;
 
 typedef struct {
@@ -214,7 +218,6 @@ static bool present_dirty(void)
         const lcd_region_t region = s_dirty[i];
         if (!present_region(region, &s_frame[region.top * LCD_W + region.left], LCD_W)) return false;
     }
-    s_dirty_count = 0;
     return true;
 }
 
@@ -227,25 +230,22 @@ static int64_t acquired;
 
 static void frame_lock(void)
 {
-    if (s_frame_lock && xSemaphoreGetMutexHolder(s_frame_lock) != xTaskGetCurrentTaskHandle()) {
-        int64_t start = esp_timer_get_time();
-        xSemaphoreTake(s_frame_lock, portMAX_DELAY);
-        acquired = esp_timer_get_time();
-        if (observe) observe(LCD_FRAME_WAIT, acquired - start);
-    }
+    int64_t start = esp_timer_get_time();
+    xSemaphoreTake(s_frame_lock, portMAX_DELAY);
+    acquired = esp_timer_get_time();
+    if (observe) observe(LCD_FRAME_WAIT, acquired - start);
 }
 
 static void frame_unlock(void)
 {
-    if (s_frame_lock && xSemaphoreGetMutexHolder(s_frame_lock) == xTaskGetCurrentTaskHandle()) {
-        if (observe) observe(LCD_FRAME_HOLD, esp_timer_get_time() - acquired);
-        xSemaphoreGive(s_frame_lock);
-    }
+    int64_t elapsed = esp_timer_get_time() - acquired;
+    xSemaphoreGive(s_frame_lock);
+    if (observe) observe(LCD_FRAME_HOLD, elapsed);
 }
 
 static bool mark_dirty(lcd_region_t region)
 {
-    frame_lock();
+    if (!s_open) return fail(ESP_ERR_INVALID_STATE);
     for (int i = 0; i < s_dirty_count;) {
         const lcd_region_t dirty = s_dirty[i];
         const lcd_region_t merged = {
@@ -262,21 +262,91 @@ static bool mark_dirty(lcd_region_t region)
             i++;
         }
     }
-    if (s_dirty_count == MAX_DIRTY_REGIONS && !present_dirty()) return false;
+    // Do not publish or start DMA mid-frame. At capacity, grow the
+    // rectangle that adds the fewest pixels to the transfer.
+    if (s_dirty_count == MAX_DIRTY_REGIONS) {
+        int best = 0, cost = INT_MAX;
+        lcd_region_t combined = region;
+        for (int i = 0; i < s_dirty_count; i++) {
+            lcd_region_t r = s_dirty[i];
+            if (region.left < r.left) r.left = region.left;
+            if (region.top < r.top) r.top = region.top;
+            if (region.right > r.right) r.right = region.right;
+            if (region.bottom > r.bottom) r.bottom = region.bottom;
+            int added = region_pixels(r) - region_pixels(s_dirty[i]);
+            if (added < cost) {
+                best = i;
+                cost = added;
+                combined = r;
+            }
+        }
+        s_dirty[best] = combined;
+        return true;
+    }
     s_dirty[s_dirty_count++] = region;
     return true;
+}
+
+esp_err_t lcd_begin_frame(void)
+{
+    if (!s_ready || s_open) return ESP_ERR_INVALID_STATE;
+    if (s_draw_error != ESP_OK) return s_draw_error;
+    s_open = true;
+    s_initial_windows = s_window_count;
+    s_render_start = esp_timer_get_time();
+    return ESP_OK;
+}
+
+static void copy_regions(uint16_t *dst, const uint16_t *src)
+{
+    for (int i = 0; i < s_dirty_count; ++i) {
+        lcd_region_t r = s_dirty[i];
+        for (int y = r.top; y < r.bottom; y++) {
+            int pos = y * LCD_W + r.left;
+            memcpy(dst + pos, src + pos, (r.right - r.left) * sizeof(*dst));
+        }
+    }
 }
 
 esp_err_t lcd_flush(void)
 {
     if (!s_ready) return ESP_ERR_INVALID_STATE;
-    frame_lock();
-    if (observe && s_frame) observe(LCD_RENDER, esp_timer_get_time() - acquired);
-    if (s_draw_error == ESP_OK && present_dirty() && wait_seq(s_queued) && s_frame) {
-        s_frame_presented = true;
-    }
-    frame_unlock();
+    if (s_draw_error == ESP_OK) wait_seq(s_queued);
     return s_draw_error;
+}
+
+esp_err_t lcd_end_frame(bool *changed)
+{
+    if (!s_open) return ESP_ERR_INVALID_STATE;
+    s_open = false;
+    bool dirty = s_dirty_count || s_window_count != s_initial_windows;
+    if (changed) *changed = dirty;
+    if (dirty && observe) observe(LCD_RENDER, esp_timer_get_time() - s_render_start);
+    if (s_draw_error == ESP_OK && present_dirty() && lcd_flush() == ESP_OK && s_dirty_count) {
+        frame_lock();
+        copy_regions(s_published, s_frame);
+        s_frame_presented = true;
+        frame_unlock();
+    }
+    s_dirty_count = 0;
+    return s_draw_error;
+}
+
+void lcd_abort_frame(void)
+{
+    if (!s_open) return;
+    s_open = false;
+    if (!s_frame) {
+        lcd_flush();
+        return;
+    }
+    // The UI is the only writer of both buffers. Concurrent readers are safe.
+    copy_regions(s_frame, s_published);
+    s_dirty_count = 0;
+    if (!s_frame_presented) {
+        s_dirty[0] = (lcd_region_t){ 0, 0, LCD_W, LCD_H };
+        s_dirty_count = 1;
+    }
 }
 
 // Written and read only by the snapshot caller (one HTTP task), so no locking.
@@ -297,10 +367,10 @@ static esp_err_t snapshot(uint16_t *dst, int timeout_ms, bool bottom_up)
     esp_err_t err = s_draw_error;
     if (err == ESP_OK && !s_frame_presented) err = ESP_ERR_INVALID_STATE;
     if (err == ESP_OK && !bottom_up) {
-        for (int i = 0; i < LCD_W * LCD_H; i++) dst[i] = swap16(s_frame[i]);
+        for (int i = 0; i < LCD_W * LCD_H; i++) dst[i] = swap16(s_published[i]);
     } else if (err == ESP_OK) {
         for (int y = 0; y < LCD_H; y++) {
-            const uint16_t *src = &s_frame[y * LCD_W];
+            const uint16_t *src = &s_published[y * LCD_W];
             uint16_t *out = &dst[(LCD_H - 1 - y) * LCD_W];
             for (int x = 0; x < LCD_W; x++) out[x] = swap16(src[x]);
         }
@@ -333,7 +403,11 @@ esp_err_t lcd_enable_framebuffer(void)
     // Keep pixels in the panel's byte order so staging each row is a plain copy.
     if (!s_frame_lock && !(s_frame_lock = xSemaphoreCreateMutex())) return ESP_ERR_NO_MEM;
     s_frame = heap_caps_calloc(LCD_W * LCD_H, sizeof(*s_frame), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_frame) {
+    s_published = heap_caps_calloc(LCD_W * LCD_H, sizeof(*s_published), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_frame || !s_published) {
+        free(s_published);
+        free(s_frame);
+        s_published = s_frame = NULL;
         vSemaphoreDelete(s_frame_lock);
         s_frame_lock = NULL;
         return ESP_ERR_NO_MEM;
@@ -754,7 +828,7 @@ esp_err_t lcd_draw_rgb565_frame(const uint16_t *pixels, size_t size_bytes)
 
     const lcd_region_t screen = { 0, 0, LCD_W, LCD_H };
     if (s_frame) {
-        frame_lock();
+        if (!s_open) return ESP_ERR_INVALID_STATE;
         memcpy(s_frame, pixels, size_bytes);
         s_dirty[0] = screen;
         s_dirty_count = 1;
@@ -1264,6 +1338,9 @@ esp_err_t lcd_enable_framebuffer(void) { return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t lcd_snapshot(uint16_t *dst, int timeout_ms) { return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t lcd_snapshot_bottom_up(uint16_t *dst, int timeout_ms) { return ESP_ERR_NOT_SUPPORTED; }
 void lcd_snapshot_timing(int64_t *wait_us, int64_t *copy_us) { *wait_us = *copy_us = 0; }
+esp_err_t lcd_begin_frame(void) { return ESP_ERR_NOT_SUPPORTED; }
+esp_err_t lcd_end_frame(bool *changed) { return ESP_ERR_NOT_SUPPORTED; }
+void lcd_abort_frame(void) {}
 esp_err_t lcd_flush(void) { return ESP_ERR_NOT_SUPPORTED; }
 uint32_t lcd_window_count(void) { return 0; }
 esp_err_t lcd_set_brightness(int percent) { return ESP_ERR_NOT_SUPPORTED; }

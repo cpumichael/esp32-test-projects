@@ -61,9 +61,11 @@ static draw_timing_t start_timing(void)
 static bool flush_display(void)
 {
     ui_stage("present");
-    esp_err_t err = lcd_flush();
+    bool changed = false;
+    esp_err_t err = lcd_end_frame(&changed);
     if (err == ESP_OK) {
-        ui_presented();
+        if (changed) ui_presented();
+        else ui_input(0);
         ui_stage("dispatch");
         return true;
     }
@@ -86,6 +88,7 @@ static bool benchmark(const char *mode)
     const int n = sizeof(colors) / sizeof(colors[0]);
     draw_timing_t start = start_timing();
     for (int i = 0; i < n; i++) {
+        if (lcd_begin_frame() != ESP_OK) return false;
         lcd_fill(colors[i]);
         if (!flush_display()) return false;
     }
@@ -93,6 +96,7 @@ static bool benchmark(const char *mode)
 
     start = start_timing();
     for (int i = 0; i < 100; i++) {
+        if (lcd_begin_frame() != ESP_OK) return false;
         lcd_rect(150, 110, 12, 12, colors[i % n]);
         if (!flush_display()) return false;
     }
@@ -100,6 +104,7 @@ static bool benchmark(const char *mode)
 
     start = start_timing();
     for (int i = 0; i < 10; i++) {
+        if (lcd_begin_frame() != ESP_OK) return false;
         lcd_text(4, 20, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 2, LCD_WHITE, LCD_BLACK);
         if (!flush_display()) return false;
     }
@@ -107,6 +112,7 @@ static bool benchmark(const char *mode)
 
     start = start_timing();
     for (int i = 0; i < 10; i++) {
+        if (lcd_begin_frame() != ESP_OK) return false;
         lcd_text(40, 60, "FNK0104B", 5, LCD_YELLOW, LCD_BLACK);
         if (!flush_display()) return false;
     }
@@ -122,6 +128,7 @@ static bool benchmark(const char *mode)
         start = start_timing();
         for (int j = 0; j < samples; j++) {
             int x = 120 + j, y = 80 + j;
+            if (lcd_begin_frame() != ESP_OK) return false;
             draw_stroke(x, y, x + strokes[i].dx, y + strokes[i].dy, colors[j % n]);
             if (!flush_display()) return false;
         }
@@ -130,10 +137,12 @@ static bool benchmark(const char *mode)
 
     const int sprite_y = 190, sprite_size = 24, sprite_step = 6;
     int sprite_x = 20;
+    if (lcd_begin_frame() != ESP_OK) return false;
     lcd_rect(sprite_x, sprite_y, sprite_size, sprite_size, LCD_CYAN);
     if (!flush_display()) return false;
     start = start_timing();
     for (int i = 0; i < samples; i++) {
+        if (lcd_begin_frame() != ESP_OK) return false;
         lcd_rect(sprite_x, sprite_y, sprite_size, sprite_size, LCD_BLACK);
         sprite_x += sprite_step;
         lcd_rect(sprite_x, sprite_y, sprite_size, sprite_size, LCD_CYAN);
@@ -143,6 +152,7 @@ static bool benchmark(const char *mode)
 
     start = start_timing();
     for (int i = 0; i < 10; i++) {
+        if (lcd_begin_frame() != ESP_OK) return false;
         lcd_text_font(4, 20, "The quick brown fox jumps", &font_atkinson16, LCD_WHITE, LCD_BLACK);
         if (!flush_display()) return false;
     }
@@ -159,6 +169,7 @@ static bool benchmark(const char *mode)
     for (int f = 0; f < sizeof(subpixel_fonts) / sizeof(subpixel_fonts[0]); f++) {
         start = start_timing();
         for (int i = 0; i < 10; i++) {
+            if (lcd_begin_frame() != ESP_OK) return false;
             lcd_text_font(4, 20, "The quick brown fox jumps", subpixel_fonts[f].font, LCD_WHITE, LCD_BLACK);
             if (!flush_display()) return false;
         }
@@ -167,6 +178,7 @@ static bool benchmark(const char *mode)
 
     start = start_timing();
     for (int i = 0; i < 10; i++) {
+        if (lcd_begin_frame() != ESP_OK) return false;
         lcd_text_font(40, 60, "100%", &font_atkinson_bold40, LCD_YELLOW, LCD_BLACK);
         if (!flush_display()) return false;
     }
@@ -174,6 +186,7 @@ static bool benchmark(const char *mode)
 
     start = start_timing();
     for (int i = 0; i < 10; i++) {
+        if (lcd_begin_frame() != ESP_OK) return false;
         lcd_round_rect(100, 120, 92, 36, 18, colors[i % n], LCD_BLACK);
         if (!flush_display()) return false;
     }
@@ -181,6 +194,7 @@ static bool benchmark(const char *mode)
 
     start = start_timing();
     for (int i = 0; i < 10; i++) {
+        if (lcd_begin_frame() != ESP_OK) return false;
         lcd_round_box(100, 120, 92, 36, 8, 2, LCD_CYAN, colors[i % n], LCD_BLACK);
         if (!flush_display()) return false;
     }
@@ -194,6 +208,7 @@ static bool benchmark(const char *mode)
             { 24, 196, kx - 24, 8, 4, LCD_CYAN },
             { kx - 11, 189, 22, 22, 11, LCD_WHITE },
         };
+        if (lcd_begin_frame() != ESP_OK) return false;
         lcd_round_layers(17, 188, 286, 24, LCD_BLACK, slider, 3);
         if (!flush_display()) return false;
     }
@@ -204,6 +219,7 @@ static bool benchmark(const char *mode)
 // Intro: labelled color bars (checks color order and inversion), then a title card.
 static bool intro(void)
 {
+    if (lcd_begin_frame() != ESP_OK) return false;
     static const struct { const char *name; uint16_t color, text; } bars[] = {
         { "RED",   LCD_RED,   LCD_WHITE },
         { "GREEN", LCD_GREEN, LCD_BLACK },
@@ -223,6 +239,7 @@ static bool intro(void)
     lcd_text(4, 4, "TOP LEFT", 1, LCD_WHITE, LCD_RED);
     if (!flush_display()) return false;
     delay_ms(2500);
+    if (lcd_begin_frame() != ESP_OK) return false;
 
     lcd_fill(LCD_BLACK);
     lcd_frame(0, 0, lcd_width(), lcd_height(), 3, LCD_CYAN);
@@ -1465,7 +1482,6 @@ static void show_page(void)
     }
     ESP_LOGI(TAG, "Gallery: %s%s", names[page],
              page == PAGE_LINES ? (s_lines_vertical ? " (vertical)" : " (horizontal)") : "");
-
 }
 
 static void touch_screen_ready(void);
@@ -1487,12 +1503,12 @@ static void gallery_release(int start_x, int start_y, int x, int y, int max_moti
                 if (perr != ESP_OK) ESP_LOGW(TAG, "Auto power saving: %s", esp_err_to_name(perr));
                 draw_auto_power_option();
             }
-    #if CONFIG_PM_ENABLE
+#if CONFIG_PM_ENABLE
             if (in_box(CPU_SLEEP_ROW, start_x, start_y) && in_box(CPU_SLEEP_ROW, x, y)) {
                 s_slow_cpu_on_screen_off = !s_slow_cpu_on_screen_off;
                 draw_cpu_sleep_option();
             }
-    #endif
+#endif
         } else if (page == PAGE_WIDGETS) {
             // Widget buttons are handled on touch-down above.
         } else if (page == PAGE_GAMMA) {
@@ -1850,6 +1866,7 @@ static void sweep_tick(void)
 
 static void event_loop(void)
 {
+    if (lcd_begin_frame() != ESP_OK) return;
     show_page();
     if (!flush_display()) return;
     unsigned pending = 0;
@@ -1860,10 +1877,12 @@ static void event_loop(void)
         bool refresh = !gesture.contact.active && !asleep && !sweep_due;
         int64_t deadline = light && refresh ? s_lp.hold_until_us : sweep_due;
         if (ui_next(&e)) {
+            if (lcd_begin_frame() != ESP_OK) return;
             ui_stage("dispatch");
             ui_input(e.us);
             handle_input(e);
         } else if (sweep_due && now >= sweep_due) {
+            if (lcd_begin_frame() != ESP_OK) return;
             ui_stage("sweep");
             sweep_tick();
         } else if (refresh && (pending || (deadline && now >= deadline))) {
@@ -1871,14 +1890,18 @@ static void event_loop(void)
             unsigned flags = pending;
             pending = 0;
             if (canvas) continue;
+            if (lcd_begin_frame() != ESP_OK) return;
             if (light) {
-                if (!lp_update()) continue;
+                lp_update();
             } else if (page == PAGE_HOME) {
-                if (!update_home(false)) continue;
+                update_home(false);
             } else if (((flags & UPDATE_WIFI) && (page == PAGE_WIDGETS || page == PAGE_THEMES || page == PAGE_POWER)) ||
                        ((flags & UPDATE_POWER) && page == PAGE_POWER)) {
                 show_page();
-            } else continue;
+            } else {
+                lcd_abort_frame();
+                continue;
+            }
         } else {
             ui_stage(asleep ? "screen_off" : "waiting");
             ui_wait(deadline);
@@ -1926,13 +1949,14 @@ static void run_display(void)
     } else if (err != ESP_OK) {
         ESP_LOGE(TAG, "Framebuffer initialization failed: %s", esp_err_to_name(err));
         return;
-    } else if (!flush_display() || !benchmark("PSRAM framebuffer")) {
+    } else if (lcd_begin_frame() != ESP_OK || !flush_display() || !benchmark("PSRAM framebuffer")) {
         return;
     }
 #endif
     if (!intro()) return;
 
     if (!have_touch) {
+        if (lcd_begin_frame() != ESP_OK) return;
         center_text(200, "touch not found", 2, LCD_RED, LCD_BLACK);
         flush_display();
         ESP_LOGE(TAG, "Touch unavailable; showing the intro only");
