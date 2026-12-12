@@ -2044,34 +2044,8 @@ static bool draw_canvas(void)
     }
 }
 
-void app_main(void)
+static void run_display(void)
 {
-    ESP_LOGI(TAG, "Built-in LCD + touch demo");
-    lcd_set_observer(ui_observe);
-    board_log_chip_info();
-    board_leds_init();
-    // Before wifi_start: settings_init does the NVS init that Wi-Fi then reuses (it's idempotent).
-    const esp_err_t settings_err = settings_init(SETTINGS, SET_COUNT);
-    if (settings_err != ESP_OK) ESP_LOGW(TAG, "Settings: %s (using defaults)", esp_err_to_name(settings_err));
-    s_ui_event = xSemaphoreCreateBinary();
-    // Starts INTERACTIVE (CPU at its maximum, no light sleep) until the inactivity timeout.
-    const esp_err_t power_err = power_init(settings_get(SET_PM_AUTO), settings_get(SET_IDLE_S), on_power_state, NULL);
-    if (power_err != ESP_OK) ESP_LOGW(TAG, "Power management: %s", esp_err_to_name(power_err));
-    const esp_err_t stats_err = sysstats_start();
-    if (stats_err != ESP_OK) ESP_LOGW(TAG, "System stats: %s", esp_err_to_name(stats_err));
-    // Non-blocking: the demo runs the same without Wi-Fi. Screenshots need the framebuffer.
-    const esp_err_t wifi_err = wifi_start();
-    if (wifi_err == ESP_OK) {
-        s_wifi_started = true;
-        web_start();
-    } else if (wifi_err != ESP_ERR_NOT_FOUND) {
-        ESP_LOGW(TAG, "Running offline: %s", esp_err_to_name(wifi_err));
-    }
-    ha_set_change_callback(ui_event, NULL);
-    esp_err_t ha_err = ha_init();
-    if (ha_err == ESP_OK && wifi_err == ESP_OK) ha_err = ha_start();
-    if (ha_err != ESP_OK) ESP_LOGE(TAG, "Home Assistant init: %s", esp_err_to_name(ha_err));
-
     if (lcd_init() != ESP_OK) {
         // No built-in LCD on this board (or init failed): fast-blink the LEDs.
         for (bool on = true;; on = !on) {
@@ -2135,4 +2109,47 @@ void app_main(void)
     delay_ms(1500);
     while (gallery() && draw_canvas()) {}
     ui_stage("stopped");
+}
+
+static void ui_task(void *arg)
+{
+    run_display();
+    ui_stage("stopped");
+    vTaskDelete(NULL);
+}
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "Built-in LCD + touch demo");
+    lcd_set_observer(ui_observe);
+    board_log_chip_info();
+    board_leds_init();
+    // Before wifi_start: settings_init does the NVS init that Wi-Fi then reuses (it's idempotent).
+    const esp_err_t settings_err = settings_init(SETTINGS, SET_COUNT);
+    if (settings_err != ESP_OK) ESP_LOGW(TAG, "Settings: %s (using defaults)", esp_err_to_name(settings_err));
+    s_ui_event = xSemaphoreCreateBinary();
+    // Starts INTERACTIVE (CPU at its maximum, no light sleep) until the inactivity timeout.
+    const esp_err_t power_err = power_init(settings_get(SET_PM_AUTO), settings_get(SET_IDLE_S), on_power_state, NULL);
+    if (power_err != ESP_OK) ESP_LOGW(TAG, "Power management: %s", esp_err_to_name(power_err));
+    const esp_err_t stats_err = sysstats_start();
+    if (stats_err != ESP_OK) ESP_LOGW(TAG, "System stats: %s", esp_err_to_name(stats_err));
+    // Non-blocking: the demo runs the same without Wi-Fi. Screenshots need the framebuffer.
+    const esp_err_t wifi_err = wifi_start();
+    if (wifi_err == ESP_OK) {
+        s_wifi_started = true;
+        web_start();
+    } else if (wifi_err != ESP_ERR_NOT_FOUND) {
+        ESP_LOGW(TAG, "Running offline: %s", esp_err_to_name(wifi_err));
+    }
+    ha_set_change_callback(ui_event, NULL);
+    esp_err_t ha_err = ha_init();
+    if (ha_err == ESP_OK && wifi_err == ESP_OK) ha_err = ha_start();
+    if (ha_err != ESP_OK) ESP_LOGE(TAG, "Home Assistant init: %s", esp_err_to_name(ha_err));
+
+    // Keep the original priority while isolating UI work from Wi-Fi on core 0.
+    if (xTaskCreatePinnedToCore(ui_task, "ui", 6144, NULL, 1, NULL,
+                                CONFIG_FREERTOS_NUMBER_OF_CORES - 1) != pdPASS) {
+        ui_stage("task_failed");
+        ESP_LOGE(TAG, "Could not start UI");
+    }
 }
