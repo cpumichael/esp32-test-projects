@@ -13,6 +13,8 @@ CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
 # inactivity timeout = 80-240 MHz DFS and automatic light sleep through tickless idle.
 CONFIG_PM_ENABLE=y
 CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+# Keep the native USB console available while a host is connected.
+CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
 # Diagnostics for GET /api/power: sleep counts and time (callbacks in the tickless idle hook)
 # and, for /api/power/locks, time held per lock and per CPU mode (cheap bookkeeping at each
 # mode switch, no polling).

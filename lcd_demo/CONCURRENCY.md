@@ -29,7 +29,7 @@ changes signal the UI after updating power and settings.
 Touch and BOOT level ISRs mask their source and give the input semaphore.
 When released, input arms the interrupts before blocking, with a 30 s
 safety timeout. Without IRQ support it polls every 20 ms or 200 ms in idle.
-During contact the task delays 20 ms between reads. Every down sample and
+During contact the task delays 10 ms between reads. Every down sample and
 BOOT press records activity, even if the coordinates have not changed.
 Read errors cancel a gesture until a confirmed release.
 
@@ -41,8 +41,15 @@ On overflow the producer replaces stale contacts with a cancel and preserves
 a new down or clear. Orphan moves and releases are ignored.
 
 The UI owns the captured control until release or cancellation. It handles
-pressed feedback, drag, tap, swipe, long-press sweep and canvas strokes
-without polling touch. HA and network callbacks only set flags and wake
+pressed feedback, drag, tap, swipe and canvas strokes without polling touch.
+Grabbing a slider knob preserves the starting value. On Widgets, slow
+horizontal movement uses one-quarter of the normal sensitivity, rising
+smoothly to full sensitivity at higher speeds. Touching elsewhere on the
+track jumps on contact. The knob and backlight update during the drag and
+the final applied value is queued for persistence when the contact ends.
+Only the Themes page runs the long-press sweep.
+
+HA and network callbacks only set flags and wake
 the UI. The dispatcher reads fresh state after the interaction. It blocks
 until an event, animation step or light reconciliation deadline. Screen
 off preserves the last publication, optionally caps the CPU at 80 MHz and

@@ -6,6 +6,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "ui_input.h"
+#include "widgets.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include <stdatomic.h>
@@ -343,41 +344,32 @@ static esp_err_t show_image(int index)
 
 typedef struct {
     const char *name;
-    uint16_t bg;         // page background
-    uint16_t surface;    // status bar, cards, neutral buttons
-    uint16_t text;
-    uint16_t dim;        // secondary text
-    uint16_t accent;     // primary buttons, slider fill, toggles
-    uint16_t on_accent;  // text on accent
-    uint16_t track;      // slider track, separators, borders
+    widget_palette_t palette;
 } theme_t;
 
 static const theme_t THEMES[] = {
-    { "Midnight",  LCD_RGB(14, 18, 30),  LCD_RGB(32, 40, 64),    LCD_WHITE,              LCD_RGB(150, 156, 170),
-                   LCD_RGB(0, 170, 255), LCD_BLACK,              LCD_RGB(60, 66, 84) },
-    { "Light",     LCD_RGB(236, 239, 244), LCD_RGB(255, 255, 255), LCD_RGB(20, 24, 32),  LCD_RGB(96, 104, 118),
-                   LCD_RGB(0, 110, 220), LCD_WHITE,              LCD_RGB(196, 202, 212) },
-    { "Graphite",  LCD_RGB(22, 22, 22),  LCD_RGB(46, 46, 46),    LCD_RGB(235, 235, 235), LCD_RGB(150, 150, 150),
-                   LCD_RGB(255, 140, 0), LCD_BLACK,              LCD_RGB(80, 80, 80) },
-    { "Ocean",     LCD_RGB(0, 43, 54),   LCD_RGB(7, 54, 66),     LCD_RGB(238, 232, 213), LCD_RGB(147, 161, 161),
-                   LCD_RGB(42, 161, 152), LCD_BLACK,             LCD_RGB(88, 110, 117) },
-    { "Rose",      LCD_RGB(30, 20, 28),  LCD_RGB(58, 38, 54),    LCD_RGB(250, 235, 245), LCD_RGB(184, 152, 172),
-                   LCD_RGB(255, 90, 140), LCD_BLACK,             LCD_RGB(92, 62, 82) },
-    { "Terminal",  LCD_BLACK,            LCD_RGB(0, 36, 12),     LCD_RGB(60, 255, 120),  LCD_RGB(0, 160, 70),
-                   LCD_RGB(0, 220, 90),  LCD_BLACK,              LCD_RGB(0, 72, 30) },
-    { "Amber",     LCD_BLACK,            LCD_RGB(44, 28, 0),     LCD_RGB(255, 176, 0),   LCD_RGB(176, 112, 0),
-                   LCD_RGB(255, 176, 0), LCD_BLACK,              LCD_RGB(84, 54, 0) },
-    { "Contrast",  LCD_BLACK,            LCD_RGB(32, 32, 32),    LCD_WHITE,              LCD_RGB(210, 210, 210),
-                   LCD_RGB(255, 214, 0), LCD_BLACK,              LCD_RGB(110, 110, 110) },
+    { "Midnight", {  LCD_RGB(14, 18, 30),  LCD_RGB(32, 40, 64),    LCD_WHITE,              LCD_RGB(150, 156, 170),
+                   LCD_RGB(0, 170, 255), LCD_BLACK,              LCD_RGB(60, 66, 84) } },
+    { "Light", {     LCD_RGB(236, 239, 244), LCD_RGB(255, 255, 255), LCD_RGB(20, 24, 32),  LCD_RGB(96, 104, 118),
+                   LCD_RGB(0, 110, 220), LCD_WHITE,              LCD_RGB(196, 202, 212) } },
+    { "Graphite", {  LCD_RGB(22, 22, 22),  LCD_RGB(46, 46, 46),    LCD_RGB(235, 235, 235), LCD_RGB(150, 150, 150),
+                   LCD_RGB(255, 140, 0), LCD_BLACK,              LCD_RGB(80, 80, 80) } },
+    { "Ocean", {     LCD_RGB(0, 43, 54),   LCD_RGB(7, 54, 66),     LCD_RGB(238, 232, 213), LCD_RGB(147, 161, 161),
+                   LCD_RGB(42, 161, 152), LCD_BLACK,             LCD_RGB(88, 110, 117) } },
+    { "Rose", {      LCD_RGB(30, 20, 28),  LCD_RGB(58, 38, 54),    LCD_RGB(250, 235, 245), LCD_RGB(184, 152, 172),
+                   LCD_RGB(255, 90, 140), LCD_BLACK,             LCD_RGB(92, 62, 82) } },
+    { "Terminal", {  LCD_BLACK,            LCD_RGB(0, 36, 12),     LCD_RGB(60, 255, 120),  LCD_RGB(0, 160, 70),
+                   LCD_RGB(0, 220, 90),  LCD_BLACK,              LCD_RGB(0, 72, 30) } },
+    { "Amber", {     LCD_BLACK,            LCD_RGB(44, 28, 0),     LCD_RGB(255, 176, 0),   LCD_RGB(176, 112, 0),
+                   LCD_RGB(255, 176, 0), LCD_BLACK,              LCD_RGB(84, 54, 0) } },
+    { "Contrast", {  LCD_BLACK,            LCD_RGB(32, 32, 32),    LCD_WHITE,              LCD_RGB(210, 210, 210),
+                   LCD_RGB(255, 214, 0), LCD_BLACK,              LCD_RGB(110, 110, 110) } },
 };
 #define THEME_COUNT ((int)(sizeof(THEMES) / sizeof(THEMES[0])))
 static int s_theme;
-#define T (&THEMES[s_theme])
+#define T (&THEMES[s_theme].palette)
 
-#define BTN_R       8        // corner radius for buttons and cards
-#define PRESS_DARKEN 128     // pressed primary: accent mixed this much (of 255) toward black (50 %)
-#define PRESS_TINT   72      // pressed secondary/neutral: fill mixed this much toward the accent
-
+#define CARD_R       8        // corner radius for cards
 #define SLIDER_X    28
 #define SLIDER_W    264
 #define SLIDER_Y    100      // track centre
@@ -395,11 +387,10 @@ static const settings_def_t SETTINGS[SET_COUNT] = {
     [SET_IDLE_S]     = { "idle_s", 5, 3600, CONFIG_POWER_IDLE_TIMEOUT_S },
 };
 
-typedef struct { int x, y, w, h; } box_t;
-static const box_t BTN_DRAW   = { 16, 124, 92, 36 };
-static const box_t BTN_OK     = { 116, 124, 88, 36 };
-static const box_t BTN_CANCEL = { 212, 124, 92, 36 };
-static const box_t TOGGLE     = { 252, 46, 48, 26 };
+static const widget_box_t BTN_DRAW   = { 16, 124, 92, 36 };
+static const widget_box_t BTN_OK     = { 116, 124, 88, 36 };
+static const widget_box_t BTN_CANCEL = { 212, 124, 92, 36 };
+static const widget_box_t TOGGLE     = { 252, 46, 48, 26 };
 
 static const char *const ICON_SUN[16] = {
     "................", ".......##.......", "..#....##....#..", "...#........#...",
@@ -431,17 +422,6 @@ static void draw_icon(int x, int y, const char *const rows[16], uint16_t fg, uin
     lcd_bitmap1(x, y, 16, 16, bits, fg, bg);
 }
 
-static bool in_box(box_t b, int x, int y)
-{
-    return x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h;
-}
-
-static void label_in_box(box_t b, const char *s, const font_t *f, uint16_t fg, uint16_t bg)
-{
-    lcd_text_font(b.x + (b.w - lcd_text_font_width(s, f)) / 2,
-                  b.y + (b.h - lcd_font_height(f)) / 2, s, f, fg, bg);
-}
-
 static void status_bar(const char *title, const char *right)
 {
     lcd_rect(0, 0, lcd_width(), 26, T->surface);
@@ -452,39 +432,9 @@ static void status_bar(const char *title, const char *right)
     }
 }
 
-// Button styles. Pressed (shown while the finger is down): primary darkens its accent,
-// secondary and neutral get an accent tint. Neither depends on the text color, which
-// equals or nearly equals the accent in some themes (Amber, Terminal).
-enum { BTN_PRIMARY, BTN_SECONDARY, BTN_NEUTRAL };
-
-static void button_colors(int style, bool pressed, uint16_t *fill, uint16_t *border, uint16_t *text)
+static void draw_button(widget_box_t b, const char *label, widget_button_style_t style, bool pressed)
 {
-    switch (style) {
-    case BTN_PRIMARY:
-        *fill = pressed ? lcd_mix(T->accent, LCD_BLACK, PRESS_DARKEN) : T->accent;
-        *border = *fill;
-        // A black label is unreadable on the darkened accent, so it turns white while pressed.
-        *text = pressed && T->on_accent == LCD_BLACK ? LCD_WHITE : T->on_accent;
-        break;
-    case BTN_SECONDARY:
-        *fill = pressed ? lcd_mix(T->bg, T->accent, PRESS_TINT) : T->bg;
-        *border = T->accent;
-        *text = T->accent;
-        break;
-    default:
-        *fill = pressed ? lcd_mix(T->surface, T->accent, PRESS_TINT) : T->surface;
-        *border = T->track;
-        *text = T->text;
-        break;
-    }
-}
-
-static void draw_button(box_t b, const char *label, int style, bool pressed)
-{
-    uint16_t fill, border, text;
-    button_colors(style, pressed, &fill, &border, &text);
-    lcd_round_box(b.x, b.y, b.w, b.h, BTN_R, border == fill ? 0 : 2, border, fill, T->bg);
-    label_in_box(b, label, &font_atkinson_bold18, text, fill);
+    widget_button(b, label, &font_atkinson_bold18, style, pressed, T);
 }
 
 static void draw_buttons(int pressed)
@@ -494,34 +444,13 @@ static void draw_buttons(int pressed)
     draw_button(BTN_CANCEL, "Cancel", BTN_NEUTRAL, pressed == 2);
 }
 
-static void draw_toggle(box_t b, bool on)
-{
-    const int d = b.h - 6;
-    const lcd_shape_t layers[] = {
-        { b.x, b.y, b.w, b.h, b.h / 2, on ? T->accent : T->track },
-        { on ? b.x + b.w - d - 3 : b.x + 3, b.y + 3, d, d, d / 2, on ? LCD_WHITE : T->dim },
-    };
-    lcd_round_layers(b.x, b.y, b.w, b.h, T->surface, layers, 2);
-}
-
-static int slider_knob_x(int percent)
-{
-    return SLIDER_X + (percent - SLIDER_MIN) * SLIDER_W / (100 - SLIDER_MIN);
-}
+static const slider_track_t backlight_track = { SLIDER_X, SLIDER_W, SLIDER_MIN, 100 };
 
 static bool s_slider_value;   // the current page shows the large brightness readout
 
 static void draw_slider(int percent, int old_percent)
 {
-    (void)old_percent;   // the whole strip is redrawn in one pass, so nothing needs erasing
-    const int kx = slider_knob_x(percent);
-    const lcd_shape_t layers[] = {
-        { SLIDER_X - 4, SLIDER_Y - 4, SLIDER_W + 8, 8, 4, T->track },
-        { SLIDER_X - 4, SLIDER_Y - 4, kx - SLIDER_X + 8, 8, 4, T->accent },
-        { kx - KNOB_R, SLIDER_Y - KNOB_R, 2 * KNOB_R, 2 * KNOB_R, KNOB_R, T->text },
-    };
-    lcd_round_layers(SLIDER_X - KNOB_R - 1, SLIDER_Y - KNOB_R - 1, SLIDER_W + 2 * KNOB_R + 2, 2 * KNOB_R + 2,
-                     T->bg, layers, 3);
+    widget_slider_update(backlight_track, SLIDER_Y, KNOB_R, percent, old_percent, T);
     if (!s_slider_value) return;
 
     // Right-aligned readout; clear only the space to its left so the digits don't flicker.
@@ -790,12 +719,12 @@ static void show_fonts(void)
 
 // ---- Themes page: the same widgets in each theme; tap a widget to try it, elsewhere for the next theme ----
 
-static const box_t CARD = { 8, 32, 304, 54 };
-static const box_t ROW1 = { 8, 168, 304, 22 };
-static const box_t ROW2 = { 8, 192, 304, 22 };
+static const widget_box_t CARD = { 8, 32, 304, 54 };
+static const widget_box_t ROW1 = { 8, 168, 304, 22 };
+static const widget_box_t ROW2 = { 8, 192, 304, 22 };
 static bool s_toggle = true;
 
-static void list_row(box_t b, const char *label, const char *value, bool line)
+static void list_row(widget_box_t b, const char *label, const char *value, bool line)
 {
     lcd_text_font(b.x + 8, b.y + 3, label, &font_atkinson14, T->text, T->bg);
     lcd_text_font(b.x + b.w - 8 - lcd_text_font_width(value, &font_atkinson14), b.y + 3, value,
@@ -808,16 +737,16 @@ static void show_themes(void)
     char right[24];
     snprintf(right, sizeof(right), "%d/%d", s_theme + 1, THEME_COUNT);
     char title[32];
-    snprintf(title, sizeof(title), "Theme: %s", T->name);
+    snprintf(title, sizeof(title), "Theme: %s", THEMES[s_theme].name);
     lcd_fill(T->bg);
     status_bar(title, right);
 
-    lcd_round_box(CARD.x, CARD.y, CARD.w, CARD.h, BTN_R, 1, T->track, T->surface, T->bg);
+    lcd_round_box(CARD.x, CARD.y, CARD.w, CARD.h, CARD_R, 1, T->track, T->surface, T->bg);
     lcd_text_font(CARD.x + 12, CARD.y + 6, "Temperature", &font_atkinson12, T->dim, T->surface);
     lcd_text_font(CARD.x + 12, CARD.y + 22, "23.5 C", &font_atkinson24, T->text, T->surface);
     lcd_text_font(TOGGLE.x - 8 - lcd_text_font_width("Fan", &font_atkinson14), TOGGLE.y + 4, "Fan",
                   &font_atkinson14, T->dim, T->surface);
-    draw_toggle(TOGGLE, s_toggle);
+    widget_toggle(TOGGLE, s_toggle, T);
 
     s_slider_value = false;
     draw_slider(slider_percent(), -1);
@@ -840,7 +769,6 @@ static void slider_set_brightness(int percent, int *shown)
         ESP_LOGW(TAG, "Backlight brightness failed: %s", esp_err_to_name(err));
         return;
     }
-    settings_set(SET_BRIGHTNESS, percent);   // RAM only; the settings task writes flash later
     const int applied = slider_percent();
     if (applied == *shown) return;
     draw_slider(applied, *shown);
@@ -1037,13 +965,13 @@ static lp_slider_t lp_sat(void) { return (lp_slider_t){ 60, 236, 184, 0, 100, gr
 
 // The tabs sit 20 px below the title bar, centered as a pair. Each one's touch area is its
 // half of the band LP_TAB_TOP..LP_TAB_BOTTOM (the whole button and the space around it).
-static const box_t LP_TAB_WHITE  = { 12, 46, 144, 32 };
-static const box_t LP_TAB_COLOR  = { 164, 46, 144, 32 };
+static const widget_box_t LP_TAB_WHITE  = { 12, 46, 144, 32 };
+static const widget_box_t LP_TAB_COLOR  = { 164, 46, 144, 32 };
 #define LP_TAB_TOP    38
 #define LP_TAB_BOTTOM 82
-static const box_t LP_TAB_HIT[2] = { { 0, LP_TAB_TOP, 160, LP_TAB_BOTTOM - LP_TAB_TOP },
+static const widget_box_t LP_TAB_HIT[2] = { { 0, LP_TAB_TOP, 160, LP_TAB_BOTTOM - LP_TAB_TOP },
                                      { 160, LP_TAB_TOP, 160, LP_TAB_BOTTOM - LP_TAB_TOP } };
-static const box_t LP_PRESETS[3] = { { 12, 184, 92, 30 }, { 114, 184, 92, 30 }, { 216, 184, 92, 30 } };
+static const widget_box_t LP_PRESETS[3] = { { 12, 184, 92, 30 }, { 114, 184, 92, 30 }, { 216, 184, 92, 30 } };
 static const char *const LP_PRESET_NAMES[3] = { "Warm", "Neutral", "Day" };
 static const int LP_PRESET_K[3] = { 2700, 4000, 6500 };
 #define LP_SWATCH_Y 222
@@ -1053,6 +981,11 @@ static const int LP_SWATCH_HUES[8] = { 0, 30, 55, 120, 180, 230, 275, 320 };
 static int lp_swatch_x(int k) { return 26 + k * 38; }
 
 static int lp_clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static slider_track_t lp_track(const lp_slider_t *s)
+{
+    return (slider_track_t){ s->x, s->w, s->min, s->max };
+}
 
 static int lp_value_at(const lp_slider_t *s, int x)
 {
@@ -1077,18 +1010,12 @@ static void lp_invalidate_tracks(void)
 static void lp_draw_slider(const lp_slider_t *s, int v)
 {
     v = lp_clamp(v, s->min, s->max);
-    const int range = s->max - s->min;
-    const int kx = s->x + (range > 0 ? (int)((int64_t)(v - s->min) * s->w / range) : 0);
-    const int top = s->y - LP_KNOB_R - 1, h = 2 * LP_KNOB_R + 2;
     if (!s->grad) {
-        const lcd_shape_t layers[] = {
-            { s->x - 4, s->y - 4, s->w + 8, 8, 4, T->track },
-            { s->x - 4, s->y - 4, kx - s->x + 8, 8, 4, T->accent },
-            { kx - LP_KNOB_R, s->y - LP_KNOB_R, 2 * LP_KNOB_R, 2 * LP_KNOB_R, LP_KNOB_R, T->text },
-        };
-        lcd_round_layers(s->x - LP_KNOB_R - 1, top, s->w + 2 * LP_KNOB_R + 2, h, T->bg, layers, 3);
+        widget_slider(lp_track(s), s->y, LP_KNOB_R, v, T);
         return;
     }
+    const int kx = slider_center(lp_track(s), v);
+    const int top = s->y - LP_KNOB_R - 1, h = 2 * LP_KNOB_R + 2;
     lp_gradient_t *track = &s_lp_gradients[s->grad == grad_kelvin ? 0 : s->grad == grad_hue ? 1 : 2];
     const float hue = s->grad == grad_sat ? s_lp.value.hue : 0;
     const bool recalc = track->min != s->min || track->max != s->max || track->width != s->w ||
@@ -1417,36 +1344,36 @@ esp_err_t app_power_configure(int auto_on, int timeout_s)
     return err;
 }
 
-static const box_t BTN_SCREEN_OFF = { 60, 112, 200, 48 };
-static const box_t AUTO_POWER_ROW = { 16, 40, 288, 44 };
+static const widget_box_t BTN_SCREEN_OFF = { 60, 112, 200, 48 };
+static const widget_box_t AUTO_POWER_ROW = { 16, 40, 288, 44 };
 
 static void draw_auto_power_option(void)
 {
-    const box_t b = AUTO_POWER_ROW;
+    const widget_box_t b = AUTO_POWER_ROW;
     const bool on = power_auto();
-    lcd_round_box(b.x, b.y, b.w, b.h, BTN_R, 1, T->track, T->surface, T->bg);
+    lcd_round_box(b.x, b.y, b.w, b.h, CARD_R, 1, T->track, T->surface, T->bg);
     lcd_text_font(b.x + 12, b.y + 3, "Auto power saving", &font_atkinson16, T->text, T->surface);
     char line[48];
     if (on) snprintf(line, sizeof(line), "Idle after %d s: %d-%d MHz, light sleep", power_timeout_s(),
                      CONFIG_POWER_IDLE_MIN_MHZ, CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
     else snprintf(line, sizeof(line), "Off: %d MHz, no sleep, Wi-Fi always on", CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
     lcd_text_font(b.x + 12, b.y + 25, line, &font_atkinson12, T->dim, T->surface);
-    draw_toggle((box_t){ b.x + b.w - 60, b.y + 9, 48, 26 }, on);
+    widget_toggle((widget_box_t){ b.x + b.w - 60, b.y + 9, 48, 26 }, on, T);
 }
 
 #if CONFIG_PM_ENABLE
-static const box_t CPU_SLEEP_ROW = { 16, 168, 288, 44 };
+static const widget_box_t CPU_SLEEP_ROW = { 16, 168, 288, 44 };
 
 static void draw_cpu_sleep_option(void)
 {
-    const box_t b = CPU_SLEEP_ROW;
-    lcd_round_box(b.x, b.y, b.w, b.h, BTN_R, 1, T->track, T->surface, T->bg);
+    const widget_box_t b = CPU_SLEEP_ROW;
+    lcd_round_box(b.x, b.y, b.w, b.h, CARD_R, 1, T->track, T->surface, T->bg);
     lcd_text_font(b.x + 12, b.y + 3, "Slow CPU when screen is off", &font_atkinson16, T->text, T->surface);
     char clock[16];
     snprintf(clock, sizeof(clock), "%d MHz",
              s_slow_cpu_on_screen_off ? SCREEN_OFF_CPU_MHZ : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
     lcd_text_font(b.x + 12, b.y + 25, clock, &font_atkinson12, T->dim, T->surface);
-    draw_toggle((box_t){ b.x + b.w - 60, b.y + 9, 48, 26 }, s_slow_cpu_on_screen_off);
+    widget_toggle((widget_box_t){ b.x + b.w - 60, b.y + 9, 48, 26 }, s_slow_cpu_on_screen_off, T);
 }
 #endif
 
@@ -1488,7 +1415,7 @@ static void screen_off(void)
 // First page, one right swipe from the photo. Actions use the same captured
 // press/release convention as the rest of the gallery.
 enum { SETUP_ENTER, SETUP_FORGET, SETUP_CONFIRM, SETUP_BACK, SETUP_CANCEL };
-static const box_t setup_buttons[] = {
+static const widget_box_t setup_buttons[] = {
     { 14, 111, 292, 41 }, { 14, 162, 292, 41 }, { 14, 111, 292, 41 },
     { 14, 162, 292, 41 }, { 73, 183, 174, 36 }
 };
@@ -1505,7 +1432,7 @@ static bool setup_running(wifi_phase_t phase)
 
 static void setup_line(int y, const char *s, const font_t *font, uint16_t color)
 {
-    label_in_box((box_t){0, y, 320, 23}, s, font, color, T->bg);
+    widget_label((widget_box_t){0, y, 320, 23}, s, font, color, T->bg);
 }
 
 static void show_wifi(void)
@@ -1627,13 +1554,13 @@ static void gallery_release(int start_x, int start_y, int x, int y, int max_moti
     if (max_motion <= (page == PAGE_HOME ? HOME_TAP_SLOP_PX : TAP_SLOP_PX)) {
         if (page == PAGE_WIFI) return;
         if (page == PAGE_POWER) {
-            if (in_box(AUTO_POWER_ROW, start_x, start_y) && in_box(AUTO_POWER_ROW, x, y)) {
+            if (widget_contains(AUTO_POWER_ROW, start_x, start_y) && widget_contains(AUTO_POWER_ROW, x, y)) {
                 const esp_err_t perr = app_power_configure(!power_auto(), -1);
                 if (perr != ESP_OK) ESP_LOGW(TAG, "Auto power saving: %s", esp_err_to_name(perr));
                 draw_auto_power_option();
             }
 #if CONFIG_PM_ENABLE
-            if (in_box(CPU_SLEEP_ROW, start_x, start_y) && in_box(CPU_SLEEP_ROW, x, y)) {
+            if (widget_contains(CPU_SLEEP_ROW, start_x, start_y) && widget_contains(CPU_SLEEP_ROW, x, y)) {
                 s_slow_cpu_on_screen_off = !s_slow_cpu_on_screen_off;
                 draw_cpu_sleep_option();
             }
@@ -1669,12 +1596,12 @@ static void gallery_release(int start_x, int start_y, int x, int y, int max_moti
         } else if (page == PAGE_THEMES) {
             if (start_y < 26) {
                 redraw = true;   // the title redraws the page in the same theme
-            } else if (in_box((box_t){ TOGGLE.x - 40, TOGGLE.y - 10, TOGGLE.w + 50, TOGGLE.h + 20 }, start_x, start_y)) {
+            } else if (widget_contains((widget_box_t){ TOGGLE.x - 40, TOGGLE.y - 10, TOGGLE.w + 50, TOGGLE.h + 20 }, start_x, start_y)) {
                 s_toggle = !s_toggle;
-                draw_toggle(TOGGLE, s_toggle);
+                widget_toggle(TOGGLE, s_toggle, T);
             } else {
                 s_theme = (s_theme + 1) % THEME_COUNT;
-                ESP_LOGI(TAG, "Theme: %s", T->name);
+                ESP_LOGI(TAG, "Theme: %s", THEMES[s_theme].name);
                 redraw = true;
             }
         } else {
@@ -1755,11 +1682,13 @@ typedef enum {
 static struct {
     contact_t contact;
     action_t action;
-    box_t draw, hit;
+    widget_box_t draw, hit;
     const char *label;
     int style, index, shown;
-    bool inside, moved;
-    lp_slider_t slider;
+    bool inside;
+    slider_drag_t drag;
+    slider_speed_drag_t speed_drag;
+    int start_brightness;
     lp_control_t control;
 } gesture;
 static int color, sweep_step, sweep_shown;
@@ -1772,7 +1701,7 @@ static void paint_press(bool pressed)
     else draw_button(gesture.draw, gesture.label, gesture.style, pressed);
 }
 
-static void press(action_t action, int index, box_t draw, box_t hit, const char *label, int style)
+static void press(action_t action, int index, widget_box_t draw, widget_box_t hit, const char *label, int style)
 {
     gesture.action = action;
     gesture.index = index;
@@ -1787,7 +1716,7 @@ static bool light_slider(lp_slider_t slider, lp_control_t control, int value, in
 {
     if (!lp_near(&slider, x, y)) return false;
     gesture.action = LIGHT_SLIDER;
-    gesture.slider = slider;
+    gesture.drag = slider_begin(lp_track(&slider), value, x, LP_KNOB_R);
     gesture.control = control;
     gesture.shown = value;
     return true;
@@ -1807,15 +1736,15 @@ static void light_down(int x, int y)
               tab ? "Color" : "White", tab == s_lp.tab ? BTN_PRIMARY : BTN_NEUTRAL);
     } else if (!s_lp.tab && lp_has(HA_CTL_COLOR_TEMP)) {
         for (int k = 0; k < 3; k++) {
-            if (in_box(LP_PRESETS[k], x, y)) {
+            if (widget_contains(LP_PRESETS[k], x, y)) {
                 press(PRESET, k, LP_PRESETS[k], LP_PRESETS[k], LP_PRESET_NAMES[k], BTN_NEUTRAL);
                 return;
             }
         }
     } else if (s_lp.tab && lp_has(HA_CTL_COLOR)) {
         for (int k = 7; k >= 0; k--) {
-            box_t hit = { lp_swatch_x(k) - 19, LP_SWATCH_Y - LP_SWATCH_R - 6, 39, 2 * LP_SWATCH_R + 13 };
-            if (in_box(hit, x, y)) {
+            widget_box_t hit = { lp_swatch_x(k) - 19, LP_SWATCH_Y - LP_SWATCH_R - 6, 39, 2 * LP_SWATCH_R + 13 };
+            if (widget_contains(hit, x, y)) {
                 press(SWATCH, k, hit, hit, NULL, 0);
                 return;
             }
@@ -1839,29 +1768,34 @@ static void begin_contact(int x, int y)
     } else if (light) {
         light_down(x, y);
     } else if (page == PAGE_WIDGETS || page == PAGE_THEMES) {
-        static const box_t boxes[] = { BTN_DRAW, BTN_OK, BTN_CANCEL };
+        static const widget_box_t boxes[] = { BTN_DRAW, BTN_OK, BTN_CANCEL };
         static const int styles[] = { BTN_PRIMARY, BTN_SECONDARY, BTN_NEUTRAL };
         static const char *const labels[][3] = { {"Draw", "OK", "Cancel"}, {"Start", "Edit", "Cancel"} };
         for (int i = 0; i < 3; i++) {
-            if (in_box(boxes[i], x, y)) {
+            if (widget_contains(boxes[i], x, y)) {
                 press(BUTTON, i, boxes[i], boxes[i], labels[page == PAGE_THEMES][i], styles[i]);
                 return;
             }
         }
         if (abs(y - SLIDER_Y) <= 16) {
             gesture.action = BRIGHTNESS;
-            gesture.shown = slider_percent();
-            gesture.moved = false;
+            gesture.shown = gesture.start_brightness = slider_percent();
+            if (page == PAGE_WIDGETS) {
+                gesture.speed_drag = slider_speed_begin(backlight_track, gesture.shown, x,
+                                                       KNOB_R, gesture.contact.first.us);
+            } else {
+                gesture.drag = slider_begin(backlight_track, gesture.shown, x, KNOB_R);
+            }
         }
     } else if (page == PAGE_WIFI) {
         for (int i = 0; i <= SETUP_CANCEL; i++) {
-            box_t b = setup_buttons[i];
-            if ((setup_actions & (1u << i)) && in_box(b, x, y)) {
+            widget_box_t b = setup_buttons[i];
+            if ((setup_actions & (1u << i)) && widget_contains(b, x, y)) {
                 press(SETUP_BUTTON, i, b, b, setup_labels[i], i == SETUP_ENTER ? BTN_PRIMARY : BTN_NEUTRAL);
                 return;
             }
         }
-    } else if (page == PAGE_POWER && in_box(BTN_SCREEN_OFF, x, y)) {
+    } else if (page == PAGE_POWER && widget_contains(BTN_SCREEN_OFF, x, y)) {
         press(OFF_BUTTON, 0, BTN_SCREEN_OFF, BTN_SCREEN_OFF, "Screen off", BTN_PRIMARY);
     }
 }
@@ -1966,33 +1900,33 @@ static void handle_input(input_t e)
         break;
     case LIGHT_SLIDER:
         if (c.active) {
-            int v = lp_value_at(&gesture.slider, e.x);
+            int v = slider_update(&gesture.drag, e.x, gesture.shown);
             if (v != gesture.shown) {
                 gesture.shown = v;
                 lp_edit(gesture.control, v);
             }
         }
         break;
-    case BRIGHTNESS:
-        if (e.kind == CANCEL) break;
-        if (!gesture.moved && e.us - c.first.us >= LONG_PRESS_MS * 1000) {
-            if (e.kind == UP) {
+    case BRIGHTNESS: {
+        if (c.active && page == PAGE_WIDGETS) {
+            int percent = slider_speed_move(&gesture.speed_drag, e.x, e.us);
+            if (percent != gesture.shown) slider_set_brightness(percent, &gesture.shown);
+        } else if (page == PAGE_THEMES && e.kind != CANCEL) {
+            int percent = slider_update(&gesture.drag, c.last.x, gesture.shown);
+            if (!gesture.drag.moved && e.kind == UP && e.us - c.first.us >= LONG_PRESS_MS * 1000) {
                 sweep_shown = slider_percent();
                 sweep_step = 0;
                 sweep_due = esp_timer_get_time();
+            } else if ((gesture.drag.moved || e.kind == UP) && percent != gesture.shown) {
+                slider_set_brightness(percent, &gesture.shown);
             }
-            break;
         }
-        if (abs(c.last.x - c.first.x) > TAP_SLOP_PX) gesture.moved = true;
-        if (gesture.moved || e.kind == UP) {
-            int x = gesture.moved ? c.last.x : c.first.x;
-            int percent = SLIDER_MIN + (x - SLIDER_X) * (100 - SLIDER_MIN) / SLIDER_W;
-            percent = lp_clamp(percent, SLIDER_MIN, 100);
-            if (percent != gesture.shown) slider_set_brightness(percent, &gesture.shown);
-        }
+        if (!c.active && gesture.shown != gesture.start_brightness)
+            settings_set(SET_BRIGHTNESS, gesture.shown);
         break;
+    }
     default: {
-        bool inside = in_box(gesture.hit, c.last.x, c.last.y);
+        bool inside = widget_contains(gesture.hit, c.last.x, c.last.y);
         if (gesture.inside != (c.active && inside)) paint_press(c.active && inside);
         if (e.kind == UP && inside) activate();
         break;

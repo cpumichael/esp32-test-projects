@@ -11,6 +11,7 @@
 #include "board.h"
 
 #define POLL_MS 20
+#define CONTACT_POLL_MS 10
 
 static SemaphoreHandle_t wake_ui, wake_input;
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
@@ -120,7 +121,7 @@ static void input_task(void *arg)
             }
         }
         if (state != TOUCH_UP || boot) {
-            vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+            vTaskDelay(pdMS_TO_TICKS(state == TOUCH_DOWN ? CONTACT_POLL_MS : POLL_MS));
         } else {
             // Arm level interrupts before blocking so a racing press wakes us.
             touch_irq_arm();

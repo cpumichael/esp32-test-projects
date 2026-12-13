@@ -211,6 +211,7 @@ cmake/app.cmake      shared app setup (board selection, per-board sdkconfig, sha
 idf.sh               ./idf.sh <board> <app> <idf.py args>
 components/board/    shared code: pin config (Kconfig), LED helpers (GPIO or WS2812), chip info
 components/wifi/     shared code: Wi-Fi station, optional hotspot setup, auto-reconnect and mDNS
+components/widgets/  shared LCD buttons, toggles, sliders and slider touch handling
 components/oled/     shared code: SSD1306 OLED over I2C, 1-bit framebuffer, 5x7 font
 adc_oled/            analog input → OLED number + bar; XIAO C6 endpoint calibration
 hello_world/         hello world app (CMakeLists.txt, sdkconfig.defaults, main/)
