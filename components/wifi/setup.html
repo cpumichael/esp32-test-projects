@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wi-Fi setup</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0e121e;color:#f6f8ff;font:17px/1.45 system-ui,sans-serif}
+main{margin:8vh auto;width:min(92%,420px);padding:24px;background:#202840;border-radius:18px}
+h1{margin:0;font-size:28px}
+p{color:#cdd8ef}
+label{display:block;margin:16px 0 6px}
+input,button{font:inherit;color:inherit;border-radius:9px;padding:11px}
+input{background:#101729;border:1px solid #7284a8;width:100%}
+input[type=checkbox]{width:auto;accent-color:#0af}
+button{width:100%;margin-top:16px;background:#0af;color:#091120;font-weight:bold;border:0}
+button:disabled{opacity:.6}
+output{display:block;margin-top:18px}
+</style>
+<main>
+<h1>Wi-Fi setup</h1>
+<p>Enter the details for your 2.4 GHz network. Stay on the setup hotspot until the display confirms the connection.</p>
+<form id="join" method="post" action="/provision/credentials" autocomplete="off">
+<label for="ssid">Network name</label>
+<input id="ssid" name="ssid" required maxlength="32" autocapitalize="none" spellcheck="false">
+<label for="key">Wi-Fi password</label>
+<input id="key" type="password" name="password" required minlength="8" maxlength="64" autocomplete="new-password">
+<label><input id="show" type="checkbox"> Show password</label>
+<button id="save" disabled>Save &amp; Connect</button>
+</form>
+<output id="status" role="status">Contacting device…</output>
+</main>
+<script>
+const byId=id=>document.getElementById(id), form=byId('join'), save=byId('save'), statusBox=byId('status');
+let token, busy=false, done=false, feedback='';
+byId('show').onchange=e=>byId('key').type=e.target.checked?'text':'password';
+async function poll(){
+ if(done||busy)return;
+ try{
+  const r=await fetch('/provision/status',{cache:'no-store',signal:AbortSignal.timeout(5000)});
+  if(!r.ok)throw Error();
+  const s=await r.json();
+  if(busy)return;
+  token=r.headers.get('X-Setup-Token');
+  done=s.done;
+  save.disabled=!s.ready||!token;
+  statusBox.textContent=s.ready&&feedback?feedback:s.message;
+  if(done)form.reset();
+ }catch{if(!busy)statusBox.textContent='Reconnect to the setup hotspot or check the display for the result.'}
+}
+form.onsubmit=async e=>{
+ e.preventDefault();
+ if(busy||save.disabled)return;
+ busy=save.disabled=true;
+ feedback='';
+ statusBox.textContent='Sending details…';
+ try{
+  const r=await fetch(form.action,{method:'POST',body:new URLSearchParams(new FormData(form)),
+    headers:{'X-Setup-Token':token},signal:AbortSignal.timeout(6000)});
+  if(r.status===400)feedback='Use a 1–32 byte name and an 8–63 character password or 64 hex digits.';
+  if(r.ok)byId('key').value='';
+ }catch{statusBox.textContent='Checking connection…'}
+ busy=false;
+ poll();
+};
+async function refresh(){await poll();if(!done)setTimeout(refresh,1500)}
+refresh();
+</script>
+</html>

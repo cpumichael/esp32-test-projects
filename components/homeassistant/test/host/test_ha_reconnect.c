@@ -107,8 +107,9 @@ esp_err_t esp_websocket_client_start(esp_websocket_client_handle_t client)
 
 esp_err_t esp_websocket_client_destroy(esp_websocket_client_handle_t client)
 {
-    assert(false && "unexpected client destruction");
-    return ESP_FAIL;
+    assert(client == &ws && !ha_connected());
+    ws = (struct esp_websocket_client){0};
+    return ESP_OK;
 }
 
 int esp_websocket_client_send_text(esp_websocket_client_handle_t client,
@@ -232,5 +233,13 @@ int main(int argc, char **argv)
     assert(ha_generation() > offline_generation);
     assert(ha_entity_get(0, &entity) && entity.valid && entity.on);
     assert(ha_set_on(0, false) == ESP_OK);
+    assert(ha_network_set(false) == ESP_OK && !ha_connected() && !ws.running);
+    assert(ha_network_set(false) == ESP_OK);
+    assert(ha_set_on(0, true) == ESP_ERR_INVALID_STATE);
+    assert(ha_network_set(true) == ESP_OK && ws.running);
+    assert(ha_network_set(true) == ESP_OK);
+    attempt(true, false);
+    assert(ha_connected() && ws.subscriptions == 1);
+    assert(ha_entity_get(0, &entity) && entity.valid && !entity.on);
     printf("HA reconnect (%s): passed after 60 failed retries\n", argv[1]);
 }

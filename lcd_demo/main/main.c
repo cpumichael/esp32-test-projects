@@ -23,6 +23,11 @@
 #include "web.h"
 #include "ui_stats.h"
 #include "wifi.h"
+#include "wifi_setup.h"
+
+#if !CONFIG_WIFI_RUNTIME_SETUP
+#error "lcd_demo requires runtime Wi-Fi setup. Enable CONFIG_WIFI_RUNTIME_SETUP and reconfigure."
+#endif
 
 static const char *TAG = "lcd_demo";
 extern const uint8_t cosmic_cliffs_start[] asm("_binary_cosmic_cliffs_jpg_start");
@@ -60,12 +65,16 @@ static draw_timing_t start_timing(void)
     return (draw_timing_t){ esp_timer_get_time(), lcd_window_count() };
 }
 
+static bool private_page, full_page;
+
 static bool flush_display(void)
 {
     ui_stage("present");
     bool changed = false;
     esp_err_t err = lcd_end_frame(&changed);
     if (err == ESP_OK) {
+        if (full_page && changed) web_private_frame(private_page);
+        full_page = false;
         if (changed) ui_presented();
         else ui_input(0);
         ui_stage("dispatch");
@@ -248,7 +257,7 @@ static bool intro(void)
     center_text(60, "FNK0104B", 5, LCD_YELLOW, LCD_BLACK);
     center_text(120, "ILI9341 320x240", 2, LCD_WHITE, LCD_BLACK);
     center_text(150, "FT6336U touch", 2, LCD_WHITE, LCD_BLACK);
-    center_text(200, "touch the screen", 2, LCD_GREEN, LCD_BLACK);
+    center_text(194, "Swipe right on photo for Wi-Fi setup", 1, LCD_GREEN, LCD_BLACK);
     return flush_display();
 }
 
@@ -1476,15 +1485,107 @@ static void screen_off(void)
     asleep = true;
 }
 
-enum { PAGE_PHOTO, PAGE_RINGS, PAGE_GAMMA, PAGE_LINES, PAGE_PIXELS, PAGE_WIDGETS, PAGE_FONTS, PAGE_SUBPIXEL, PAGE_THEMES, PAGE_HOME, PAGE_POWER, PAGE_COUNT };
-static const char *const names[] = { "Cosmic Cliffs", "RGB rings", "Gamma", "Lines", "Pixel grid", "Widgets", "Fonts", "Subpixel", "Themes", "Home",
+// First page, one right swipe from the photo. Actions use the same captured
+// press/release convention as the rest of the gallery.
+enum { SETUP_ENTER, SETUP_FORGET, SETUP_CONFIRM, SETUP_BACK, SETUP_CANCEL };
+static const box_t setup_buttons[] = {
+    { 14, 111, 292, 41 }, { 14, 162, 292, 41 }, { 14, 111, 292, 41 },
+    { 14, 162, 292, 41 }, { 73, 183, 174, 36 }
+};
+static const char *const setup_labels[] = {
+    "Set up Wi-Fi", "Forget network", "Yes, forget network", "Keep network", "Cancel setup"
+};
+static bool confirm_forget, setup_visible;
+static unsigned setup_actions;
+
+static bool setup_running(wifi_phase_t phase)
+{
+    return phase >= NET_STARTING_SETUP && phase <= NET_SUCCESS;
+}
+
+static void setup_line(int y, const char *s, const font_t *font, uint16_t color)
+{
+    label_in_box((box_t){0, y, 320, 23}, s, font, color, T->bg);
+}
+
+static void show_wifi(void)
+{
+    wifi_setup_info_t w;
+    wifi_setup_get(&w);
+    setup_actions = 0;
+    lcd_fill(T->bg);
+    bool active = setup_running(w.phase);
+    status_bar(active ? "Wi-Fi setup" : "Wi-Fi", "Swipe left for photo");
+    if (active) {
+        confirm_forget = false;
+        if (w.url[0]) {
+            web_private_frame(true);
+            private_page = true;
+            setup_line(31, "1. Join this network on your phone", &font_atkinson16, T->dim);
+            setup_line(54, w.hotspot, &font_atkinson_bold18, T->text);
+            char pass[32];
+            snprintf(pass, sizeof(pass), "Password  %s", w.key);
+            setup_line(78, pass, &font_atkinson_bold16, T->text);
+            setup_line(107, "2. Open this address in your browser", &font_atkinson16, T->dim);
+            setup_line(130, w.url, &font_atkinson_bold18, T->accent);
+        }
+        setup_line(155, w.message, &font_atkinson16, T->text);
+        if (w.configured && w.phase <= NET_DHCP) setup_actions = 1u << SETUP_CANCEL;
+        else setup_line(189, "Stay connected even without internet", &font_atkinson14, T->dim);
+    } else if (confirm_forget) {
+        setup_line(42, "Forget the saved Wi-Fi network?", &font_atkinson_bold18, T->text);
+        setup_line(70, "You will need to set up Wi-Fi again.", &font_atkinson16, T->dim);
+        setup_actions = (1u << SETUP_CONFIRM) | (1u << SETUP_BACK);
+    } else {
+        setup_line(29, w.message, &font_atkinson16, T->accent);
+        if (w.configured) {
+            // Bitmap font covers ASCII. Keep the full UTF-8 name in storage.
+            for (char *p = w.ssid; *p; ++p) if ((unsigned char)*p > 126) *p = '?';
+            center_text(58, w.ssid, 1, T->text, T->bg);
+        }
+        if (w.ip[0]) {
+            char line[48];
+            snprintf(line, sizeof(line), "%s   %d dBm", w.ip, w.rssi);
+            setup_line(76, line, &font_atkinson16, T->dim);
+        }
+        if (w.phase != NET_BOOT) setup_actions |= 1u << SETUP_ENTER;
+        if (w.configured) setup_actions |= 1u << SETUP_FORGET;
+        setup_line(211, "Set up Wi-Fi starts a temporary hotspot", &font_atkinson14, T->dim);
+    }
+    for (int i = 0; i <= SETUP_CANCEL; i++) {
+        if (setup_actions & (1u << i))
+            draw_button(setup_buttons[i], setup_labels[i], i == SETUP_ENTER ? BTN_PRIMARY : BTN_NEUTRAL, false);
+    }
+}
+
+static void setup_action(int i)
+{
+    if (i == SETUP_FORGET) confirm_forget = true;
+    else {
+        if (i == SETUP_CONFIRM && !confirm_forget) return;
+        confirm_forget = false;
+        if (i != SETUP_BACK) {
+            wifi_action_t action = i == SETUP_ENTER ? WIFI_RECONFIGURE :
+                                   i == SETUP_CONFIRM ? WIFI_FORGET : WIFI_CANCEL_SETUP;
+            if (wifi_request(action) != ESP_OK) ESP_LOGW(TAG, "Setup request busy");
+        }
+    }
+    show_wifi();
+}
+
+enum { PAGE_WIFI, PAGE_PHOTO, PAGE_RINGS, PAGE_GAMMA, PAGE_LINES, PAGE_PIXELS, PAGE_WIDGETS, PAGE_FONTS, PAGE_SUBPIXEL, PAGE_THEMES, PAGE_HOME, PAGE_POWER, PAGE_COUNT };
+static const char *const names[] = { "Wi-Fi", "Cosmic Cliffs", "RGB rings", "Gamma", "Lines", "Pixel grid", "Widgets", "Fonts", "Subpixel", "Themes", "Home",
                                          "Power" };
 static int page = PAGE_PHOTO;
 
 static void show_page(void)
 {
     esp_err_t err = ESP_OK;
+    full_page = true;
+    private_page = false;
+    if (page != PAGE_WIFI) confirm_forget = false;
     switch (page) {
+    case PAGE_WIFI:    show_wifi(); break;
     case PAGE_WIDGETS: show_widgets(); break;
     case PAGE_FONTS:   show_fonts(); break;
     case PAGE_SUBPIXEL: show_subpixel(); break;
@@ -1498,7 +1599,7 @@ static void show_page(void)
         err = show_image(page == PAGE_RINGS);
         if (err == ESP_OK) {
             center_text(lcd_height() - 11,
-                        page == PAGE_PHOTO ? "Cosmic Cliffs | Swipe left | Tap to draw"
+                        page == PAGE_PHOTO ? "Right: Wi-Fi | Tap: draw | Left: gallery"
                                            : "RGB rings | Swipe left/right | Tap to draw",
                         1, LCD_WHITE, LCD_BLACK);
         } else {
@@ -1524,6 +1625,7 @@ static void gallery_release(int start_x, int start_y, int x, int y, int max_moti
     bool redraw = false;
     int dx = x - start_x, dy = y - start_y;
     if (max_motion <= (page == PAGE_HOME ? HOME_TAP_SLOP_PX : TAP_SLOP_PX)) {
+        if (page == PAGE_WIFI) return;
         if (page == PAGE_POWER) {
             if (in_box(AUTO_POWER_ROW, start_x, start_y) && in_box(AUTO_POWER_ROW, x, y)) {
                 const esp_err_t perr = app_power_configure(!power_auto(), -1);
@@ -1647,7 +1749,7 @@ static void draw_stroke(int from_x, int from_y, int x, int y, uint16_t color)
 // deadline and returns to the dispatcher before waiting for more work.
 typedef enum {
     NAVIGATE, BUTTON, OFF_BUTTON, BRIGHTNESS, TAB, PRESET, SWATCH, LIGHT_SLIDER,
-    STROKE, BACK_TO_GALLERY, WAKE
+    STROKE, BACK_TO_GALLERY, WAKE, SETUP_BUTTON
 } action_t;
 
 static struct {
@@ -1751,6 +1853,14 @@ static void begin_contact(int x, int y)
             gesture.shown = slider_percent();
             gesture.moved = false;
         }
+    } else if (page == PAGE_WIFI) {
+        for (int i = 0; i <= SETUP_CANCEL; i++) {
+            box_t b = setup_buttons[i];
+            if ((setup_actions & (1u << i)) && in_box(b, x, y)) {
+                press(SETUP_BUTTON, i, b, b, setup_labels[i], i == SETUP_ENTER ? BTN_PRIMARY : BTN_NEUTRAL);
+                return;
+            }
+        }
     } else if (page == PAGE_POWER && in_box(BTN_SCREEN_OFF, x, y)) {
         press(OFF_BUTTON, 0, BTN_SCREEN_OFF, BTN_SCREEN_OFF, "Screen off", BTN_PRIMARY);
     }
@@ -1764,7 +1874,16 @@ static void activate(void)
         ESP_LOGI(TAG, "Button: %s", gesture.label);
         if (page == PAGE_WIDGETS && i == 0) open_canvas();
         break;
-    case OFF_BUTTON: sleep_requested = true; break;
+    case SETUP_BUTTON: setup_action(i); break;
+    case OFF_BUTTON: {
+        wifi_setup_info_t w;
+        wifi_setup_get(&w);
+        if (setup_running(w.phase)) {
+            page = PAGE_WIFI;
+            show_page();
+        } else sleep_requested = true;
+        break;
+    }
     case TAB:
         if (i != s_lp.tab) {
             s_lp.tab = i;
@@ -1891,8 +2010,23 @@ static void sweep_tick(void)
     sweep_due = pass == 6 ? 0 : esp_timer_get_time() + 10000;
 }
 
+static bool setup_transition(void)
+{
+    wifi_setup_info_t w;
+    wifi_setup_get(&w);
+    bool visible = setup_running(w.phase) || w.phase == NET_ERROR;
+    bool entering = visible && !setup_visible;
+    setup_visible = visible;
+    if (entering) {
+        page = PAGE_WIFI;
+        canvas = light = false;
+    }
+    return entering;
+}
+
 static void event_loop(void)
 {
+    setup_transition();
     if (lcd_begin_frame() != ESP_OK) return;
     show_page();
     if (!flush_display()) return;
@@ -1916,13 +2050,14 @@ static void event_loop(void)
             ui_stage("refresh");
             unsigned flags = pending;
             pending = 0;
+            if (flags & UPDATE_WIFI) setup_transition();
             if (canvas) continue;
             if (lcd_begin_frame() != ESP_OK) return;
             if (light) {
                 lp_update();
             } else if (page == PAGE_HOME) {
                 update_home(false);
-            } else if (((flags & UPDATE_WIFI) && (page == PAGE_WIDGETS || page == PAGE_THEMES || page == PAGE_POWER)) ||
+            } else if (((flags & UPDATE_WIFI) && (page == PAGE_WIFI || page == PAGE_WIDGETS || page == PAGE_THEMES || page == PAGE_POWER)) ||
                        ((flags & UPDATE_POWER) && page == PAGE_POWER)) {
                 show_page();
             } else {
@@ -2005,6 +2140,16 @@ static void ui_task(void *arg)
     vTaskDelete(NULL);
 }
 
+static bool ha_ready;
+
+// Serialized by the Wi-Fi manager, outside its critical sections.
+static esp_err_t network_services(bool online)
+{
+    esp_err_t web = web_set_online(online);
+    esp_err_t ha = ha_ready ? ha_network_set(online) : ESP_OK;
+    return web != ESP_OK ? web : ha;
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "Built-in LCD + touch demo");
@@ -2024,18 +2169,14 @@ void app_main(void)
     if (power_err != ESP_OK) ESP_LOGW(TAG, "Power management: %s", esp_err_to_name(power_err));
     const esp_err_t stats_err = sysstats_start();
     if (stats_err != ESP_OK) ESP_LOGW(TAG, "System stats: %s", esp_err_to_name(stats_err));
-    // Non-blocking: the demo runs the same without Wi-Fi. Screenshots need the framebuffer.
-    const esp_err_t wifi_err = wifi_start();
-    if (wifi_err == ESP_OK) {
-        s_wifi_started = true;
-        web_start();
-    } else if (wifi_err != ESP_ERR_NOT_FOUND) {
-        ESP_LOGW(TAG, "Running offline: %s", esp_err_to_name(wifi_err));
-    }
     ha_set_change_callback(ui_event, NULL);
     esp_err_t ha_err = ha_init();
-    if (ha_err == ESP_OK && wifi_err == ESP_OK) ha_err = ha_start();
-    if (ha_err != ESP_OK) ESP_LOGE(TAG, "Home Assistant init: %s", esp_err_to_name(ha_err));
+    ha_ready = ha_err == ESP_OK;
+    if (!ha_ready) ESP_LOGE(TAG, "Home Assistant init: %s", esp_err_to_name(ha_err));
+    wifi_set_services(network_services);
+    const esp_err_t wifi_err = wifi_start();
+    if (wifi_err == ESP_OK) s_wifi_started = true;
+    else ESP_LOGW(TAG, "Running offline: %s", esp_err_to_name(wifi_err));
 
     // Keep the original priority while isolating UI work from Wi-Fi on core 0.
     if (xTaskCreatePinnedToCore(ui_task, "ui", 6144, NULL, 1, NULL,

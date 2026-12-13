@@ -11,17 +11,16 @@ firmware separates acquisition, UI state and screenshot publication.
 | main | 1 | 0 on S3 | Starts settings, power, statistics, networking and UI, then exits |
 | ui | 1 | 1 on S3, 0 on single-core targets | LCD and touch startup, widget and gesture state, display I/O, canvas LEDs, panel sleep |
 | input | 2 | any | Sole touch reader after startup, BOOT sampling, user activity and ordered input events |
-| httpd | 5 | any | All HTTP handlers, including the screenshot BMP buffer and socket accounting |
+| httpd | 5 | any | Either AP setup handlers or operational handlers including screenshots, never both |
 | websocket_task | 5 | any | HA authentication, subscriptions, cache updates and notifications |
 | ha_cmd | 4 | any | HA commands, timeouts and light coalescing |
-| ha_start | 4 | any | Waits on Wi-Fi IPv4 availability and starts the client, then exits |
-| wifi_reconnect | 5 | any | Station reconnect and backoff |
+| wifi_manager | 5 | any | [Wi-Fi setup](../components/wifi/README.md), station retries, NVS credentials, HTTP and HA lifecycle |
 | settings | 1 | any | Debounced NVS writes |
 | Tmr Svc | 1 | any | One-second sysstats sample |
 
 ESP-IDF also runs its Wi-Fi driver, system event loop, TCP/IP, mDNS and
 esp_timer tasks. The power timeout runs in esp_timer. The power component
-serializes state transitions and its callback sets Wi-Fi power save under
+serializes state transitions and its callback requests Wi-Fi power save asynchronously under
 that lock. The callback must never reenter power management. HTTP power
 changes signal the UI after updating power and settings.
 

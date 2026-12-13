@@ -3,6 +3,7 @@
 #include <string.h>
 #include "board.h"
 #include "wifi.h"
+#include "roam.h"
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -18,9 +19,6 @@ static const char *TAG = "wifi";
 
 #define RETRY_MIN_MS 1000
 #define RETRY_MAX_MS 60000
-#define FAILS_BEFORE_ROTATE 3
-#define MAX_AVOID 4
-#define MAX_SCAN 16
 
 #define STA_STARTED      (1U << 0)
 #define STARTUP_COMPLETE (1U << 1)
@@ -28,11 +26,6 @@ static const char *TAG = "wifi";
 
 #define MAC_FMT "%02x:%02x:%02x:%02x:%02x:%02x"
 #define MAC_ARGS(m) (m)[0], (m)[1], (m)[2], (m)[3], (m)[4], (m)[5]
-
-typedef struct {
-    uint8_t bssid[MAX_AVOID][6];
-    size_t count;
-} avoid_list_t;
 
 // The event loop publishes network state and failures. Copy what the worker
 // needs under the lock, then release it before scans, logging, or driver calls.
@@ -54,70 +47,9 @@ void wifi_set_change_callback(void (*callback)(void))
 static bool s_associated;
 static uint32_t s_disconnects;
 static uint32_t s_retry_ms = RETRY_MIN_MS;
-static avoid_list_t s_avoid;
-static uint8_t s_last_fail[6];
-static int s_fail_streak;
-static bool s_rotate;
+static roam_t roaming;
 
 static TaskHandle_t s_reconnect_task;
-
-static bool avoided(const avoid_list_t *avoid, const uint8_t *bssid)
-{
-    for (size_t i = 0; i < avoid->count; i++) {
-        if (memcmp(avoid->bssid[i], bssid, sizeof(avoid->bssid[i])) == 0) return true;
-    }
-    return false;
-}
-
-static esp_err_t pick_other_ap(const avoid_list_t *avoid, bool *any_ap)
-{
-    wifi_config_t cfg;
-    ESP_RETURN_ON_ERROR(esp_wifi_get_config(WIFI_IF_STA, &cfg), TAG, "Read station configuration");
-
-    // Station config permits a full-width SSID. The scan filter needs a C string.
-    uint8_t ssid[sizeof(cfg.sta.ssid) + 1] = { 0 };
-    memcpy(ssid, cfg.sta.ssid, sizeof(cfg.sta.ssid));
-    const wifi_scan_config_t scan = { .ssid = ssid, .max_scan_ap_num = MAX_SCAN };
-    ESP_RETURN_ON_ERROR(esp_wifi_scan_start(&scan, true), TAG, "AP scan failed");
-
-    static wifi_ap_record_t aps[MAX_SCAN];
-    uint16_t n = MAX_SCAN;
-    const esp_err_t err = esp_wifi_scan_get_ap_records(&n, aps);
-    if (err != ESP_OK) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_clear_ap_list());
-        ESP_LOGW(TAG, "Could not read AP scan results: %s", esp_err_to_name(err));
-        return err;
-    }
-
-    // ESP-IDF returns the scan results in descending RSSI order.
-    const wifi_ap_record_t *best = NULL;
-    for (size_t i = 0; i < n; i++) {
-        if (!avoided(avoid, aps[i].bssid)) {
-            best = &aps[i];
-            break;
-        }
-    }
-    if (best) {
-        memcpy(cfg.sta.bssid, best->bssid, sizeof(cfg.sta.bssid));
-        cfg.sta.bssid_set = true;
-        cfg.sta.channel = best->primary;
-        cfg.sta.scan_method = WIFI_FAST_SCAN; // BSSID is fixed; start on its known channel
-    } else {
-        cfg.sta.bssid_set = false;
-        cfg.sta.channel = 0;
-        cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
-    }
-
-    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &cfg), TAG, "Apply AP selection");
-    *any_ap = best == NULL;
-    if (best) {
-        ESP_LOGI(TAG, "Trying AP " MAC_FMT " on channel %d (RSSI %d dBm)",
-                 MAC_ARGS(best->bssid), best->primary, best->rssi);
-    } else {
-        ESP_LOGW(TAG, "No other AP found (%u seen); trying any AP again", (unsigned)n);
-    }
-    return ESP_OK;
-}
 
 // Both the station event and successful startup are required before connecting.
 // The worker owns retry timing, so retries do not depend on the timer command queue.
@@ -135,17 +67,17 @@ static void reconnect_task(void *arg)
         taskENTER_CRITICAL(&s_lock);
         const uint32_t disconnects = s_disconnects;
         const bool associated = s_associated;
-        const bool rotate = s_rotate && !associated;
-        const avoid_list_t avoid = s_avoid;
-        if (rotate) s_rotate = false;
+        const bool rotate = roaming.rotate && !associated;
+        const avoid_list_t avoid = roaming.avoid;
+        if (rotate) roaming.rotate = false;
         taskEXIT_CRITICAL(&s_lock);
 
         if (rotate) {
             bool any_ap = false;
             const esp_err_t err = pick_other_ap(&avoid, &any_ap);
             taskENTER_CRITICAL(&s_lock);
-            if (err != ESP_OK && !s_associated) s_rotate = true;
-            if (err == ESP_OK && any_ap && s_disconnects == disconnects) s_avoid.count = 0;
+            if (err != ESP_OK && !s_associated) roaming.rotate = true;
+            if (err == ESP_OK && any_ap && s_disconnects == disconnects) roaming.avoid.count = 0;
             taskEXIT_CRITICAL(&s_lock);
         }
 
@@ -173,25 +105,6 @@ static void reconnect_task(void *arg)
     }
 }
 
-// Called with s_lock held. Repeated failures on one AP trigger a new scan.
-static void note_failure(const uint8_t *bssid)
-{
-    if (memcmp(bssid, s_last_fail, sizeof(s_last_fail)) == 0) {
-        s_fail_streak++;
-    } else {
-        memcpy(s_last_fail, bssid, sizeof(s_last_fail));
-        s_fail_streak = 1;
-    }
-    if (s_fail_streak >= FAILS_BEFORE_ROTATE) {
-        if (!avoided(&s_avoid, bssid)) {
-            if (s_avoid.count == MAX_AVOID) s_avoid.count = 0;
-            memcpy(s_avoid.bssid[s_avoid.count++], bssid, sizeof(s_last_fail));
-        }
-        s_fail_streak = 0;
-        s_rotate = true;
-    }
-}
-
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (id == WIFI_EVENT_STA_START) {
@@ -206,7 +119,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         s_associated = false;
         s_ip.addr = 0;
         s_disconnects++;
-        note_failure(d->bssid);
+        roam_failure(&roaming, d->bssid);
         taskEXIT_CRITICAL(&s_lock);
         xEventGroupClearBits(s_status, HAS_IP);
         if (s_changed) s_changed();
@@ -230,9 +143,9 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
         }
         s_ip = event->ip_info.ip;
         s_retry_ms = RETRY_MIN_MS;
-        s_fail_streak = 0;
-        s_avoid.count = 0;
-        s_rotate = false;
+        roaming.fail_streak = 0;
+        roaming.avoid.count = 0;
+        roaming.rotate = false;
     } else {
         s_ip.addr = 0;
     }

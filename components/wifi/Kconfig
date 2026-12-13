@@ -1,5 +1,21 @@
 menu "Wi-Fi"
 
+    config WIFI_RUNTIME_SETUP
+        bool "Provision over a temporary WPA2 hotspot"
+        default n
+        help
+            Requires a local UI to display the random setup password.
+
+    config WIFI_SETUP_TIMEOUT_S
+        int "Reconfiguration inactivity timeout (seconds)"
+        depends on WIFI_RUNTIME_SETUP
+        range 30 3600
+        default 300
+        help
+            Restore the saved network after waiting this long for a submission.
+            Initial setup has no timeout.
+
+    if !WIFI_RUNTIME_SETUP
     config WIFI_SSID
         string "Network name (SSID)"
         default ""
@@ -10,6 +26,8 @@ menu "Wi-Fi"
     config WIFI_PASSWORD
         string "Password"
         default ""
+
+    endif
 
     config WIFI_HOSTNAME
         string "Hostname (reachable as <hostname>.local via mDNS)"

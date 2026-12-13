@@ -64,3 +64,7 @@ ha_light_status_t ha_light_status(int i);
 // Call the entity's set service with value in its set field (brightness_pct, value,
 // temperature, position, ...). Blocking.
 esp_err_t ha_set_value(int i, float value);
+
+// Alternative to ha_start for apps with a serialized network lifecycle.
+// Call after ha_init from the network owner, never from an event callback.
+esp_err_t ha_network_set(bool online);

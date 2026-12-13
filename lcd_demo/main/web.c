@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,8 +84,16 @@ static esp_err_t index_get(httpd_req_t *req)
 // straight into the file buffer behind the header, and the file goes out in one
 // httpd_resp_send (Content-Length, no chunked encoding).
 // Instrumented: one log line per request with the time of each stage and the socket writes.
+static atomic_bool private_frame;
+
+void web_private_frame(bool hidden) { private_frame = hidden; }
+
 static esp_err_t screenshot_get(httpd_req_t *req)
 {
+    if (private_frame) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "Private display");
+    }
     const int64_t t0 = esp_timer_get_time();
     const int w = lcd_width(), h = lcd_height();
     if (w <= 0 || h <= 0) {
@@ -256,15 +265,26 @@ static esp_err_t power_post(httpd_req_t *req)
     return power_get(req);
 }
 
-void web_start(void)
+static httpd_handle_t server;
+
+esp_err_t web_set_online(bool online)
 {
+    if (!online) {
+        if (!server) return ESP_OK;
+        esp_err_t err = httpd_stop(server);
+        if (err == ESP_OK) {
+            server = NULL;
+            ESP_LOGI(TAG, "Operational HTTP stopped");
+        }
+        return err;
+    }
+    if (server) return ESP_OK;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.lru_purge_enable = true;
-    httpd_handle_t server = NULL;
     esp_err_t err = httpd_start(&server, &cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "HTTP server failed to start: %s", esp_err_to_name(err));
-        return;
+        return err;
     }
     static const httpd_uri_t routes[] = {
         { .uri = "/", .method = HTTP_GET, .handler = index_get },
@@ -275,7 +295,12 @@ void web_start(void)
         { .uri = "/api/power/locks", .method = HTTP_GET, .handler = power_locks_get },
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
-        httpd_register_uri_handler(server, &routes[i]);
+        err = httpd_register_uri_handler(server, &routes[i]);
+        if (err != ESP_OK) {
+            web_set_online(false);
+            return err;
+        }
     }
     ESP_LOGI(TAG, "HTTP server on port %d: /, /screenshot.bmp, /api/stats and /api/power", cfg.server_port);
+    return ESP_OK;
 }

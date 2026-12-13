@@ -1,3 +1,4 @@
+CONFIG_WIFI_RUNTIME_SETUP=y
 # App-specific config overrides. Board settings (target, flash, pins) live in boards/<board>/board.defaults.
 CONFIG_WIFI_HOSTNAME="lcd-demo"
 CONFIG_MDNS_ENABLE_CONSOLE_CLI=n

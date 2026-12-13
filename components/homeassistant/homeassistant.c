@@ -81,6 +81,7 @@ static bool s_auth_failed_logged;
 
 // Under s_lock.
 static ws_state_t s_state;
+static bool s_paused;
 static int s_next_id;
 static struct {
     int id;                          // pending call id, 0 = none
@@ -159,6 +160,7 @@ bool ha_entity_get(int i, ha_entity_t *out)
 // redraws its online/offline indication. Call with s_lock held.
 static void set_state_locked(ws_state_t st)
 {
+    if (s_paused) st = ST_DISCONNECTED;
     if ((s_state == ST_READY) != (st == ST_READY)) bump_generation();
     s_state = st;
 }
@@ -637,4 +639,34 @@ void ha_set_change_callback(void (*cb)(void *arg), void *arg)
 {
     s_change_arg = arg;
     s_change_cb = cb;
+}
+
+esp_err_t ha_network_set(bool online)
+{
+    if (!ha_configured() || !s_count) return ESP_OK;
+    if (online) {
+        if (s_client) return ESP_OK;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_paused = false;
+        xSemaphoreGive(s_lock);
+        return start_client();
+    }
+    if (!s_client) return ESP_OK;
+    // Reject new sends, wake any pending call and wait for its bounded
+    // send to leave the client. No application lock held during shutdown.
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_paused = true;
+    set_state_locked(ST_DISCONNECTED);
+    fail_call_locked("network offline");
+    xSemaphoreGive(s_lock);
+    xSemaphoreTake(s_call_mx, portMAX_DELAY);
+    xSemaphoreGive(s_call_mx);
+    esp_err_t err = esp_websocket_client_destroy(s_client);
+    if (err == ESP_OK) {
+        s_client = NULL;
+        free(s_msg);
+        s_msg = NULL;
+        ESP_LOGI(TAG, "Suspended while Wi-Fi is offline");
+    }
+    return err;
 }
